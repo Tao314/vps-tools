@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# vps-tools v3.0.0 - 集成版入口
+# 一个入口 + 模块，统一管理 Trojan / Xray / Hysteria2，外加 BBR、WARP、接管、备份恢复。
+# 用法：sudo bash vps-tools.sh        一键：bash <(curl -fsSL https://raw.githubusercontent.com/Tao314/vps-tools/main/vps-tools.sh)
+# 干跑测试：VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-test bash vps-tools.sh
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/lib/core.sh"
+source "$SCRIPT_DIR/lib/domain_ssl.sh"
+source "$SCRIPT_DIR/lib/trojan.sh"
+source "$SCRIPT_DIR/lib/xray.sh"
+source "$SCRIPT_DIR/lib/hysteria2.sh"
+source "$SCRIPT_DIR/lib/bbr.sh"
+source "$SCRIPT_DIR/lib/warp.sh"
+source "$SCRIPT_DIR/lib/takeover.sh"
+source "$SCRIPT_DIR/lib/backup.sh"
+
+install_dependencies() {
+  step "安装依赖"
+  if [[ "$DRY_RUN" = "1" ]]; then info "[干跑] apt-get install curl ca-certificates qrencode iproute2 xz-utils unzip openssl python3"; return 0; fi
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update && apt-get install -y curl ca-certificates qrencode iproute2 xz-utils unzip openssl python3
+}
+
+# 安装向导 6 步：系统检查 -> 域名 -> 密码 -> SSL -> 端口 -> 确认，确认前不改任何配置
+install_wizard() { # install_wizard <trojan|xray|hy2>
+  local proto="$1" domain password port
+  echo "== 安装向导：$proto（6 步，确认前不改任何配置）=="
+  echo "[1/6] 系统检查"; check_system || { error "系统检查未通过。"; return 1; }
+  echo "[2/6] 域名"; read -rp "域名（用户自解析到本机）： " domain
+  valid_domain "$domain" || { error "域名格式不对。"; return 1; }
+  domain_resolves_to_local "$domain" || return 1
+  echo "[3/6] 密码"
+  case "$proto" in trojan|hy2) password="$(password_prompt "$proto")";; xray) password=""; info "Xray 用 UUID，不用密码。"; esac
+  echo "[4/6] SSL"
+  case "$proto" in
+    trojan|hy2) install_cert_for_domain "$domain" || { warn "证书未就绪，Trojan/Hy2 需要证书才能跑，请先处理证书。"; return 1; };;
+    xray) info "Xray 用 Reality，不用自己的证书，跳过 SSL 申请。";;
+  esac
+  echo "[5/6] 端口"
+  case "$proto" in trojan) port="${TROJAN_DEFAULT_PORT}";; xray) port="${XRAY_DEFAULT_PORT}";; hy2) port="${HY2_DEFAULT_PORT}";; esac
+  read -rp "端口（默认 $port）： " p; [[ -n "$p" ]] && port="$p"
+  valid_port "$port" || { error "端口无效。"; return 1; }
+  echo "监听：$(port_status_line "$port" tcp) / 防火墙：$(firewall_check "$port")"; security_group_hint "$domain"
+  echo "[6/6] 确认"
+  echo "协议：$proto  域名：$domain  端口：$port"
+  confirm "确认安装吗？" || { info "已取消，什么都没改。"; return 1; }
+  set_state domain "$domain"
+  case "$proto" in
+    trojan) trojan_install "$domain" "$password" "$port" ;;
+    xray) xray_install "$domain" "$port" ;;
+    hy2) hy2_install "$domain" "$password" "$port" ;;
+  esac
+}
+
+install_menu() {
+  while true; do
+    clear 2>/dev/null || true
+    echo "== 安装协议 =="
+    echo "1) 安装 Trojan（10443/TCP）  2) 安装 Xray（20443/TCP，VLESS+Reality+Vision）  3) 安装 Hysteria2（30443/UDP）  0) 返回"
+    read -rp "选： " c
+    case "$c" in
+      1) install_wizard trojan; pause;;
+      2) install_wizard xray; pause;;
+      3) install_wizard hy2; pause;;
+      0) return 0;;
+      *) echo "无效选项。";;
+    esac
+  done
+}
+
+manage_menu() {
+  while true; do
+    clear 2>/dev/null || true
+    echo "== 管理已安装协议 =="
+    echo "1) 管理 Trojan  2) 管理 Xray  3) 管理 Hysteria2  0) 返回"
+    read -rp "选： " c
+    case "$c" in
+      1) trojan_manage_menu;; 2) xray_manage_menu;; 3) hy2_manage_menu;;
+      0) return 0;;
+      *) echo "无效选项。";;
+    esac
+  done
+}
+
+main_menu() {
+  require_root; ensure_dirs; detect_os_arch
+  set_state config_version "${VPS_TOOLS_VERSION}" 2>/dev/null || true
+  while true; do
+    clear 2>/dev/null || true
+    echo "========================================"
+    echo "  vps-tools v${VPS_TOOLS_VERSION}  集成版"
+    echo "  Trojan / Xray / Hysteria2 统一管理"
+    echo "========================================"
+    echo "1) 查看状态与客户端配置"
+    echo "2) 安装协议"
+    echo "3) 管理已安装协议"
+    echo "4) 接管已安装工具"
+    echo "5) 域名与 SSL"
+    echo "6) 备份与恢复"
+    echo "7) BBR 网络优化"
+    echo "8) WARP 出站"
+    echo "9) 全局设置"
+    echo "10) 日志与诊断"
+    echo "11) 更新 vps-tools"
+    echo "0) 退出"
+    read -rp "选： " choice
+    case "$choice" in
+      1) show_all_clients; pause;;
+      2) install_menu;;
+      3) manage_menu;;
+      4) takeover_menu;;
+      5) domain_ssl_menu;;
+      6) backup_menu;;
+      7) bbr_menu;;
+      8) warp_menu;;
+      9) settings_menu;;
+      10) diagnose_menu;;
+      11) upgrade_menu;;
+      0) echo "再见。"; exit 0;;
+      *) echo "无效选项，请重新选。"; sleep 1;;
+    esac
+  done
+}
+
+# 直接子命令（方便脚本调用 / 测试）：status | install trojan | bbr | warp | backup
+case "${1:-}" in
+  status) require_root; ensure_dirs; show_all_clients; exit 0;;
+  install) install_wizard "${2:-trojan}"; exit $?;;
+  bbr) bbr_menu; exit 0;;
+  warp) warp_menu; exit 0;;
+  backup) do_backup manual; exit 0;;
+  --version|-v) echo "vps-tools v${VPS_TOOLS_VERSION}"; exit 0;;
+  --help|-h) echo "用法：sudo bash vps-tools.sh [status|install <trojan|xray|hy2>|bbr|warp|backup|--version]"; exit 0;;
+  "") main_menu;;
+  *) echo "未知参数：$1，用 --help 查看。"; exit 1;;
+esac

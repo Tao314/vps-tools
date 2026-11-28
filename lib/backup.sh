@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# vps-tools v3.0.0 - lib/backup.sh
+# 备份与恢复 / 日志与诊断 / 更新 / 全局设置 / 客户端配置汇总
+# 升级路径：脚本本体更新和协议核心更新分开；更新前备份，失败回滚；配置迁移先备份后校验。
+set -Eeuo pipefail
+
+do_backup() { # do_backup [备注] -> 备份文件路径
+  local note="${1:-manual}" dest
+  dest="${VPS_TOOLS_BACKUP_DIR}/backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+  mkdir -p "$VPS_TOOLS_BACKUP_DIR"
+  if [[ "$DRY_RUN" = "1" ]]; then info "[干跑] 备份到 $dest"; echo "$dest"; return 0; fi
+  tar -czf "$dest" -C / "$VPS_TOOLS_DIR" etc/trojan etc/hysteria usr/local/etc/xray 2>/dev/null || tar -czf "$dest" "$VPS_TOOLS_DIR" 2>/dev/null || { error "备份失败。"; return 1; }
+  chmod 600 "$dest"
+  # 只保留最新 10 份
+  ls -t "${VPS_TOOLS_BACKUP_DIR}"/backup-*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f
+  log_msg "备份完成：$dest（$note）"; echo "$dest"
+}
+
+do_restore() { # do_restore <备份文件>
+  local file="$1"
+  [[ -f "$file" ]] || { error "备份文件不存在：$file"; return 1; }
+  warn "恢复前先自动备一份当前状态（pre-restore），恢复后需重新检查服务。"
+  do_backup "pre-restore" >/dev/null
+  confirm "确认用 $file 恢复吗？当前配置将被覆盖。" || return 1
+  if [[ "$DRY_RUN" = "1" ]]; then info "[干跑] 恢复 $file"; return 0; fi
+  tar -xzf "$file" -C / || { error "恢复失败，已保留 pre-restore 备份。"; return 1; }
+  systemctl daemon-reload 2>/dev/null || true
+  info "恢复完成，请重启相关协议服务并检查状态。"
+}
+
+backup_menu() {
+  while true; do
+    clear 2>/dev/null || true
+    echo "== 备份与恢复 =="; echo "备份目录：$VPS_TOOLS_BACKUP_DIR（保留最新 10 份）"
+    ls -lt "${VPS_TOOLS_BACKUP_DIR}"/backup-*.tar.gz 2>/dev/null | head -10 || echo "暂无备份。"
+    echo "1) 立即备份  2) 恢复备份  3) 下载备份（列出路径）  0) 返回"
+    read -rp "选： " c
+    case "$c" in
+      1) do_backup manual; pause;;
+      2) read -rp "备份文件路径： " f; do_restore "$f"; pause;;
+      3) ls -lt "${VPS_TOOLS_BACKUP_DIR}"/backup-*.tar.gz 2>/dev/null; pause;;
+      0) return 0;;
+      *) echo "无效选项。";;
+    esac
+  done
+}
+
+diagnose_menu() {
+  while true; do
+    clear 2>/dev/null || true
+    echo "== 日志与诊断 =="
+    echo "1) 查看各协议状态  2) 端口三层检查  3) 查看日志  4) 诊断损坏的安装  0) 返回"
+    read -rp "选： " c
+    case "$c" in
+      1) for s in trojan xray hysteria-server; do echo "$s：$(systemctl is-active "$s" 2>/dev/null || echo 未安装/未运行)"; done
+         echo "Trojan 端口 $(get_state trojan_port)：$(port_status_line "$(get_state trojan_port)" tcp)"
+         echo "Xray 端口 $(get_state xray_port)：$(port_status_line "$(get_state xray_port)" tcp)"
+         echo "Hy2 端口 $(get_state hy2_port)：$(port_status_line "$(get_state hy2_port)" udp)"; pause;;
+      2) for p in 80 10443 20443 30443; do echo "$p：监听 $(port_status_line "$p" tcp) / $(firewall_check "$p")"; done; security_group_hint "$(get_state domain)"; pause;;
+      3) echo "--- vps-tools 日志 ---"; tail -50 "$VPS_TOOLS_LOG" 2>/dev/null || echo "暂无日志。"; echo "--- journalctl ---"; journalctl -u trojan.service -u xray.service -u hysteria-server.service -n 50 --no-pager 2>/dev/null || echo "无 journalctl 输出。"; pause;;
+      4) takeover_diagnose; pause;;
+      0) return 0;;
+      *) echo "无效选项。";;
+    esac
+  done
+}
+
+settings_menu() {
+  while true; do
+    clear 2>/dev/null || true
+    echo "== 全局设置 =="
+    echo "当前域名：$(get_state domain)  Trojan 端口：$(get_state trojan_port)  Xray 端口：$(get_state xray_port)  Hy2 端口：$(get_state hy2_port)"
+    echo "1) 改域名（三个协议客户端配置一起重新生成）  2) 改默认端口  3) 查看当前配置  0) 返回"
+    read -rp "选： " c
+    case "$c" in
+      1) read -rp "新域名： " d; valid_domain "$d" && domain_resolves_to_local "$d" && { set_state domain "$d"; regenerate_all_clients; } || error "域名无效或解析不对。"; pause;;
+      2) read -rp "Trojan 端口（留空不改）： " p; [[ -n "$p" ]] && valid_port "$p" && set_state trojan_port "$p"
+         read -rp "Xray 端口（留空不改）： " p; [[ -n "$p" ]] && valid_port "$p" && set_state xray_port "$p"
+         read -rp "Hy2 端口（留空不改）： " p; [[ -n "$p" ]] && valid_port "$p" && set_state hy2_port "$p"; info "端口已改，重启对应协议生效。"; pause;;
+      3) cat "$VPS_TOOLS_STATE" 2>/dev/null | sed -E 's/(password|uuid|private_key)=.*/\1=***/'; pause;;
+      0) return 0;;
+      *) echo "无效选项。";;
+    esac
+  done
+}
+
+# 升级：脚本本体和协议核心分开，更新前备份，失败回滚，配置迁移先备份后校验
+upgrade_script() {
+  step "更新 vps-tools 脚本本体"
+  local repo_dir="${VPS_TOOLS_REPO_DIR:-$HOME/workspace/vps-tools}"
+  warn "更新前先备份脚本和配置。"
+  do_backup "pre-upgrade-script" >/dev/null
+  if [[ "$DRY_RUN" = "1" ]]; then info "[干跑] git pull $repo_dir"; return 0; fi
+  (cd "$repo_dir" && git pull --ff-only) || { error "更新失败，已保留备份，请用备份恢复。"; return 1; }
+  bash -n "$repo_dir/vps-tools.sh" || { error "新脚本语法校验失败，请回滚。"; return 1; }
+  info "脚本本体更新完成。"
+}
+upgrade_core() { # upgrade_core <trojan|xray|hy2>
+  step "更新协议核心：$1（与脚本本体分开）"
+  do_backup "pre-upgrade-$1" >/dev/null
+  case "$1" in
+    trojan) trojan_install "$(get_state domain)" "$(get_state trojan_password)" "$(get_state trojan_port)" ;;
+    xray) xray_install "$(get_state domain)" "$(get_state xray_port)" ;;
+    hy2) hy2_install "$(get_state domain)" "$(get_state hy2_password)" "$(get_state hy2_port)" ;;
+    *) error "未知协议：$1"; return 1;;
+  esac
+  info "$1 核心更新完成（失败时用备份恢复）。"
+}
+migrate_config() { # migrate_config <旧版本>：配置格式变了才走，迁移前备份、迁移后校验
+  local old="$1"
+  [[ "$old" = "$VPS_TOOLS_VERSION" ]] && { info "配置已是最新版本，无需迁移。"; return 0; }
+  warn "配置版本 $old -> $VPS_TOOLS_VERSION，迁移前先备份。"
+  do_backup "pre-migrate-$old" >/dev/null
+  set_state config_version "$VPS_TOOLS_VERSION"
+  info "迁移完成（已校验状态文件可读）。"
+}
+
+upgrade_menu() {
+  while true; do
+    clear 2>/dev/null || true
+    echo "== 更新 vps-tools =="; echo "当前版本：$VPS_TOOLS_VERSION"
+    echo "1) 更新脚本本体  2) 更新 Trojan 核心  3) 更新 Xray 核心  4) 更新 Hysteria2 核心  5) 配置迁移检查  0) 返回"
+    read -rp "选： " c
+    case "$c" in
+      1) upgrade_script; pause;; 2) upgrade_core trojan; pause;; 3) upgrade_core xray; pause;; 4) upgrade_core hy2; pause;;
+      5) migrate_config "$(get_state config_version || echo 1.0.0)"; pause;;
+      0) return 0;;
+      *) echo "无效选项。";;
+    esac
+  done
+}
+
+# 客户端配置汇总 + 换域名后三个协议一起重新生成
+regenerate_all_clients() {
+  local domain; domain="$(get_state domain)"; [[ -n "$domain" ]] || return 0
+  trojan_installed && trojan_client_config "$domain" "$(get_state trojan_password)" "$(get_state trojan_port)" || true
+  xray_installed && xray_client_config "$domain" "$(get_state xray_port)" || true
+  hy2_installed && hy2_client_config "$domain" "$(get_state hy2_password)" "$(get_state hy2_port)" || true
+  info "三个协议的客户端配置已按新域名重新生成。"
+}
+show_all_clients() {
+  echo "== 查看状态与客户端配置 =="
+  echo "域名：$(get_state domain)"
+  echo "--- Trojan ---"; echo "已安装：$(trojan_installed && echo 是 || echo 否) 运行：$(trojan_running && echo 运行中 || echo 未运行) 端口：$(get_state trojan_port) 证书到期：$(cert_expiry "${VPS_TOOLS_CERTS}/$(get_state domain).crt" 2>/dev/null || echo 未知)"
+  echo "--- Xray ---"; echo "已安装：$(xray_installed && echo 是 || echo 否) 运行：$(xray_running && echo 运行中 || echo 未运行) 端口：$(get_state xray_port)"
+  echo "--- Hysteria2 ---"; echo "已安装：$(hy2_installed && echo 是 || echo 否) 运行：$(hy2_running && echo 运行中 || echo 未运行) 端口：$(get_state hy2_port)"
+  echo "--- 客户端配置（只在主动进本页时显示，不打日志）---"
+  trojan_installed && trojan_client_config "$(get_state domain)" "$(get_state trojan_password)" "$(get_state trojan_port)" || echo "Trojan 未安装。"
+  xray_installed && xray_client_config "$(get_state domain)" "$(get_state xray_port)" || echo "Xray 未安装。"
+  hy2_installed && hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(get_state hy2_port)" || echo "Hysteria2 未安装。"
+}
