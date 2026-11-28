@@ -8,6 +8,8 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/Tao314/vps-tools/main/vps-tools.sh)
 ```
 
+首次一键运行会自动把整包下到 `/usr/local/share/vps-tools` 再执行（进程替换下入口旁边没有 `lib/`，不下整包会报找不到 `lib/core.sh`），之后直接用已下载的包。
+
 或下载后本地运行：
 
 ```bash

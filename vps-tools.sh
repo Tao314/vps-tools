@@ -5,7 +5,24 @@
 # 干跑测试：VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-test bash vps-tools.sh
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 自举：bash <(curl ...) 进程替换运行时，BASH_SOURCE 是 /dev/fd/63，
+# 旁边没有 lib/，必须先把整包下到本机再转交执行，否则报 /dev/fd/lib/core.sh 不存在。
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo /dev/fd)"
+if [[ ! -f "$SCRIPT_DIR/lib/core.sh" ]]; then
+  SRC_DIR="${VPS_TOOLS_SRC_DIR:-/usr/local/share/vps-tools}"
+  TARBALL_URL="${VPS_TOOLS_TARBALL_URL:-https://github.com/Tao314/vps-tools/archive/refs/heads/main.tar.gz}"
+  if [[ ! -f "$SRC_DIR/lib/core.sh" ]]; then
+    echo "一键运行：本机没有 lib/，先下载 v3.0.0 整包到 $SRC_DIR …"
+    command -v curl >/dev/null 2>&1 || { echo "缺少 curl，请先装 curl。"; exit 1; }
+    command -v tar >/dev/null 2>&1 || { echo "缺少 tar，请先装 tar。"; exit 1; }
+    tmpdir="$(mktemp -d)"
+    curl -fsSL "$TARBALL_URL" -o "$tmpdir/vps-tools.tar.gz" || { echo "下载失败：$TARBALL_URL"; rm -rf "$tmpdir"; exit 1; }
+    mkdir -p "$SRC_DIR"
+    tar -xzf "$tmpdir/vps-tools.tar.gz" --strip-components=1 -C "$SRC_DIR" || { echo "解压失败。"; rm -rf "$tmpdir"; exit 1; }
+    rm -rf "$tmpdir"
+  fi
+  exec bash "$SRC_DIR/vps-tools.sh" "$@"
+fi
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/core.sh"
 source "$SCRIPT_DIR/lib/domain_ssl.sh"
