@@ -12,10 +12,19 @@ if [[ ! -f "$SCRIPT_DIR/lib/core.sh" ]]; then
   SRC_DIR="${VPS_TOOLS_SRC_DIR:-/usr/local/share/vps-tools}"
   TARBALL_URL="${VPS_TOOLS_TARBALL_URL:-https://github.com/Tao314/vps-tools/archive/refs/heads/main.tar.gz}"
   # 自举必须每次都下载新整包比对，不能本机有旧包就直接跑旧包（旧逻辑会让一键命令永远跑旧版、新功能拉不到）。
-  # 比较办法：先比 VERSION 文件，再比 vps-tools.sh 内容（同版本内修 bug 不升版本号，靠后者兜底），任一不同就算有更新。
+  # 比较办法：整包递归比对（pkg_same）——只改 lib 的修复批次，版本号和入口文件都不变，
+  # 只比 VERSION + 入口两个文件会漏检（实测踩过：修复推了、装机却报“已是最新”），整包逐文件比才兜得住。
   # 不同才替换：旧整包改名备份到 ${SRC_DIR}.bak-<日期>；状态在 /opt/vps-tools，不在这个目录里，替换不影响状态。
+  # 已存整包若是开发 checkout（含 .git），跳过整包替换、直接用本机这份，别把人家的仓库冲掉。
+  pkg_same() { # pkg_same <新包目录> <已装目录> -> 0=相同：整包递归比对，任一文件不同/缺失/多余都算有更新
+    # 与 lib/backup.sh 的 pkg_same 是同一口径的两份实现（自举时 lib 还没加载，只能自带一份），改一处必须同步另一处。
+    local new="$1" cur="$2"
+    [[ -d "$new" && -d "$cur" ]] || return 1
+    [[ -f "$new/lib/core.sh" && -f "$cur/lib/core.sh" ]] || return 1
+    diff -rq --exclude=.git "$new" "$cur" >/dev/null 2>&1
+  }
   if [[ "${VPS_TOOLS_DRY_RUN:-0}" = "1" ]]; then
-    echo "[干跑] 一键自举：下载 $TARBALL_URL，解压后与 $SRC_DIR 的已存整包比较版本（VERSION + vps-tools.sh 内容），不同才替换（旧整包改名备份）；下载失败回退用本机已存整包并提示在用旧版。"
+    echo "[干跑] 一键自举：下载 $TARBALL_URL，解压后与 $SRC_DIR 的已存整包做整包比较（逐文件递归比对），不同才替换（旧整包改名备份）；下载失败回退用本机已存整包并提示在用旧版。"
     if [[ -f "$SRC_DIR/vps-tools.sh" ]]; then exec bash "$SRC_DIR/vps-tools.sh" "$@"; fi
     echo "[干跑] 本机没有已存整包，干跑到此为止。"
     exit 0
@@ -33,15 +42,9 @@ if [[ ! -f "$SCRIPT_DIR/lib/core.sh" ]]; then
     echo "[注意] 下载最新版整包失败，改用本机已存整包继续（可能是旧版，新功能不一定有）。"
   fi
   if [[ -n "$pkg_new" ]]; then
-    same=0
-    if [[ -f "$SRC_DIR/lib/core.sh" ]]; then
-      same=1
-      if [[ -f "$pkg_new/VERSION" && -f "$SRC_DIR/VERSION" ]]; then
-        cmp -s "$pkg_new/VERSION" "$SRC_DIR/VERSION" || same=0
-      fi
-      cmp -s "$pkg_new/vps-tools.sh" "$SRC_DIR/vps-tools.sh" || same=0
-    fi
-    if [[ "$same" = "1" ]]; then
+    if [[ -d "$SRC_DIR/.git" ]]; then
+      echo "一键运行：已存整包 $SRC_DIR 是开发 checkout（含 .git），跳过整包替换，直接使用本机已存整包。"
+    elif pkg_same "$pkg_new" "$SRC_DIR"; then
       echo "一键运行：本机整包已是最新版，直接使用 $SRC_DIR。"
     else
       echo "一键运行：整包有更新，替换 $SRC_DIR（旧整包改名备份）。"

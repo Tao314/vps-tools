@@ -58,7 +58,8 @@ check "干跑改伪装站输出含目标地址" "grep -q 'https://example.org' /
 check "干跑改伪装站状态已记录" "grep -q '^hy2_masquerade_url=https://example.org' /tmp/vps-tools-test/state.conf"
 
 # 9. 真机三坑修复：自举永远跑旧版 / 老装 config 缺 quic 段 / 状态丢失生成空链接
-check "自举带版本比较和旧包备份" "grep -q '比较版本' vps-tools.sh && grep -q 'cmp -s' vps-tools.sh && grep -q 'bak-' vps-tools.sh"
+check "自举带整包比较和旧包备份" "grep -q 'pkg_same' vps-tools.sh && grep -q 'diff -rq' vps-tools.sh && grep -q 'bak-' vps-tools.sh"
+check "自举与菜单更新比对口径一致（两份 pkg_same 都用 diff -rq 整包比对）" "grep -q 'diff -rq' vps-tools.sh && grep -q 'diff -rq' lib/backup.sh"
 check "自举下载失败回退本机旧包" "grep -q '改用本机已存整包' vps-tools.sh"
 check "干跑自举输出含下载/比较" "VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_SRC_DIR=/tmp/vps-tools-nosuch-src bash <(cat vps-tools.sh) --version >/tmp/vps-tools-boot.out 2>&1; grep -q '下载' /tmp/vps-tools-boot.out && grep -q '比较' /tmp/vps-tools-boot.out"
 ( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-heal
@@ -182,18 +183,24 @@ check "菜单一项一行：单项独立成行" "grep -q 'echo \"1) 更新脚本
 
 # 12. 脚本本体更新双路径：开发机 checkout 走 git pull，正式装机（tarball 整包、无 .git）走整包比对/替换
 ( export VPS_TOOLS_DRY_RUN=0
-  rm -rf /tmp/vps-tools-pkgsame; mkdir -p /tmp/vps-tools-pkgsame/{a,b,c,d}
-  for d in a b c d; do printf '3.0.0\n2026-12-07\n' > /tmp/vps-tools-pkgsame/$d/VERSION; echo same-entry > /tmp/vps-tools-pkgsame/$d/vps-tools.sh; done
+  rm -rf /tmp/vps-tools-pkgsame; mkdir -p /tmp/vps-tools-pkgsame/{a,b,c,d,e,f}/lib
+  for d in a b c d e f; do printf '3.0.0\n2026-12-07\n' > /tmp/vps-tools-pkgsame/$d/VERSION; echo same-entry > /tmp/vps-tools-pkgsame/$d/vps-tools.sh; echo core > /tmp/vps-tools-pkgsame/$d/lib/core.sh; echo libfile > /tmp/vps-tools-pkgsame/$d/lib/backup.sh; done
   printf '3.1.0\n2026-12-08\n' > /tmp/vps-tools-pkgsame/c/VERSION
   echo other-entry > /tmp/vps-tools-pkgsame/d/vps-tools.sh
+  printf 'libfilx\n' > /tmp/vps-tools-pkgsame/e/lib/backup.sh
+  echo extra > /tmp/vps-tools-pkgsame/f/lib/extra.sh
   source lib/core.sh; source lib/backup.sh
   pkg_same /tmp/vps-tools-pkgsame/a /tmp/vps-tools-pkgsame/b && echo PKGSAME_OK || echo PKGSAME_BAD
   pkg_same /tmp/vps-tools-pkgsame/a /tmp/vps-tools-pkgsame/c && echo PKGVER_BAD || echo PKGVER_OK
   pkg_same /tmp/vps-tools-pkgsame/a /tmp/vps-tools-pkgsame/d && echo PKGENTRY_BAD || echo PKGENTRY_OK
+  pkg_same /tmp/vps-tools-pkgsame/a /tmp/vps-tools-pkgsame/e && echo PKGLIB_BAD || echo PKGLIB_OK
+  pkg_same /tmp/vps-tools-pkgsame/a /tmp/vps-tools-pkgsame/f && echo PKGEXTRA_BAD || echo PKGEXTRA_OK
 ) >/tmp/vps-tools-pkgsame.out 2>&1
-check "pkg_same：VERSION 与入口都相同算无更新" "grep -q PKGSAME_OK /tmp/vps-tools-pkgsame.out"
+check "pkg_same：整包全同算无更新" "grep -q PKGSAME_OK /tmp/vps-tools-pkgsame.out"
 check "pkg_same：VERSION 不同算有更新" "grep -q PKGVER_OK /tmp/vps-tools-pkgsame.out"
 check "pkg_same：入口脚本不同算有更新" "grep -q PKGENTRY_OK /tmp/vps-tools-pkgsame.out"
+check "pkg_same：只改一个 lib 文件也算有更新（整包比对回归）" "grep -q PKGLIB_OK /tmp/vps-tools-pkgsame.out"
+check "pkg_same：多出一个文件也算有更新" "grep -q PKGEXTRA_OK /tmp/vps-tools-pkgsame.out"
 ( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-test VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-test-backup VPS_TOOLS_SRC_DIR=/tmp/vps-tools-fakepkg
   rm -rf /tmp/vps-tools-fakepkg; mkdir -p /tmp/vps-tools-fakepkg/lib
   printf '3.0.0\n2026-12-07\n' > /tmp/vps-tools-fakepkg/VERSION

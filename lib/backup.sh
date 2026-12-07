@@ -95,12 +95,13 @@ settings_menu() {
 }
 
 # 升级：脚本本体和协议核心分开，更新前备份，失败回滚，配置迁移先备份后校验
-pkg_same() { # pkg_same <新包目录> <已装目录> -> 0=相同：VERSION 与 vps-tools.sh 都相同才算无更新（与一键自举同一套比对口径）
+pkg_same() { # pkg_same <新包目录> <已装目录> -> 0=相同：整包递归比对，任一文件不同/缺失/多余都算有更新
+  # 与 vps-tools.sh 自举 stub 内的 pkg_same 是同一口径的两份实现（自举时 lib 还没加载，那边只能自带一份），改一处必须同步另一处。
+  # 只比 VERSION + 入口两个文件会漏检只改 lib 的修复批次（实测踩过），所以整包逐文件比。
   local new="$1" cur="$2"
-  [[ -f "$new/VERSION" && -f "$cur/VERSION" ]] || return 1
-  cmp -s "$new/VERSION" "$cur/VERSION" || return 1
-  [[ -f "$new/vps-tools.sh" && -f "$cur/vps-tools.sh" ]] || return 1
-  cmp -s "$new/vps-tools.sh" "$cur/vps-tools.sh"
+  [[ -d "$new" && -d "$cur" ]] || return 1
+  [[ -f "$new/lib/core.sh" && -f "$cur/lib/core.sh" ]] || return 1
+  diff -rq --exclude=.git "$new" "$cur" >/dev/null 2>&1
 }
 script_pkg_dir() { # 当前运行脚本的整包目录：优先显式指定，其次入口已算好的 SCRIPT_DIR，最后按本文件位置推（lib/ 的上一级）
   if [[ -n "${VPS_TOOLS_SRC_DIR:-}" ]]; then echo "$VPS_TOOLS_SRC_DIR"; return 0; fi
@@ -122,7 +123,7 @@ upgrade_script() {
   fi
   local url="${VPS_TOOLS_TARBALL_URL:-https://github.com/Tao314/vps-tools/archive/refs/heads/main.tar.gz}"
   if [[ "$DRY_RUN" = "1" ]]; then
-    info "[干跑] 整包更新：下载 $url，解压后与已装整包 $pkg_dir 比较（VERSION + vps-tools.sh），不同才替换（旧整包改名备份 .bak-<日期时间>），新入口 bash -n 校验失败自动恢复备份。"
+    info "[干跑] 整包更新：下载 $url，解压后与已装整包 $pkg_dir 做整包比较（逐文件递归比对），不同才替换（旧整包改名备份 .bak-<日期时间>），新入口 bash -n 校验失败自动恢复备份。"
     return 0
   fi
   command -v curl >/dev/null 2>&1 || { error "缺少 curl，无法下载更新。"; return 1; }
