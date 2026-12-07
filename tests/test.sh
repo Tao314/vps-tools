@@ -38,6 +38,24 @@ check "干跑 status 有三个协议" "grep -q Trojan /tmp/vps-tools-status.out 
 check "干跑备份" "bash vps-tools.sh backup >/tmp/vps-tools-backup.out 2>&1"
 # 7. README 与菜单一致
 check "README 有 11 项菜单" "grep -q '备份与恢复' README.md && grep -q 'BBR 网络优化' README.md && grep -q 'WARP 出站' README.md"
+# 8. Hy2 连接保活 + 端口跳跃 + Salamander 混淆（干跑断言，只打印命令不动系统）
+check "Hy2 模板带 quic 保活段" "grep -q 'keepAlivePeriod: 10s' lib/hysteria2.sh && grep -q 'maxIdleTimeout: 60s' lib/hysteria2.sh"
+check "Hy2 菜单有端口跳跃/混淆开关" "grep -q '端口跳跃开关' lib/hysteria2.sh && grep -q '混淆开关' lib/hysteria2.sh"
+check "Hy2 伪装站默认维基百科且菜单可改" "grep -q 'https://www.wikipedia.org' lib/hysteria2.sh && grep -q '改伪装站' lib/hysteria2.sh"
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-test
+  source lib/core.sh; source lib/hysteria2.sh
+  set_state hy2_port 30443; set_state domain example.com; set_state hy2_password testpw
+  hy2_hop_enable 30000-39999
+  hy2_obfs_enable
+  printf 'https://example.org\n' | hy2_masquerade_change
+  hy2_client_config example.com testpw 30443
+) >/tmp/vps-tools-hy2feat.out 2>&1
+check "干跑开端口跳跃有 REDIRECT 到 30443" "grep -q 'iptables -t nat -A PREROUTING' /tmp/vps-tools-hy2feat.out && grep -q '30000:39999' /tmp/vps-tools-hy2feat.out && grep -q 'REDIRECT --to-ports 30443' /tmp/vps-tools-hy2feat.out"
+check "干跑跳跃状态已记录" "grep -q '^hy2_hop_enabled=1' /tmp/vps-tools-test/state.conf && grep -q '^hy2_hop_range=30000-39999' /tmp/vps-tools-test/state.conf"
+check "干跑开混淆生成独立密码并记录" "grep -q '^hy2_obfs_enabled=1' /tmp/vps-tools-test/state.conf && grep -qE '^hy2_obfs_password=.+' /tmp/vps-tools-test/state.conf"
+check "干跑 URI 同时带 mport 和 obfs" "grep -q 'mport=30000-39999' /tmp/vps-tools-hy2feat.out && grep -q 'obfs=salamander' /tmp/vps-tools-hy2feat.out && grep -q 'obfs-password=' /tmp/vps-tools-hy2feat.out"
+check "干跑改伪装站输出含目标地址" "grep -q 'https://example.org' /tmp/vps-tools-hy2feat.out"
+check "干跑改伪装站状态已记录" "grep -q '^hy2_masquerade_url=https://example.org' /tmp/vps-tools-test/state.conf"
 
 echo "----"
 echo "通过 $PASS，失败 $FAIL"

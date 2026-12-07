@@ -9,6 +9,12 @@ HY2_BIN="/usr/local/bin/hysteria"
 HY2_CONFIG="/etc/hysteria/config.yaml"
 HY2_SERVICE="hysteria-server"
 HY2_DEFAULT_PORT="30443"
+HY2_HOP_SERVICE="hy2-porthop"
+HY2_HOP_UNIT="/etc/systemd/system/${HY2_HOP_SERVICE}.service"
+HY2_HOP_DEFAULT_RANGE="30000-39999"
+HY2_MASQUERADE_DEFAULT_URL="https://www.wikipedia.org"
+# 本文件所在目录：端口跳跃的 systemd 单元要回调本文件里的 hy2_hop_rules 函数
+HY2_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo /usr/local/share/vps-tools/lib)"
 
 hy2_installed() { [[ -x "$HY2_BIN" && -f "$HY2_CONFIG" ]]; }
 hy2_running() { systemctl is-active --quiet "$HY2_SERVICE" 2>/dev/null; }
@@ -32,10 +38,18 @@ tls:
 auth:
   type: password
   password: ${password}
+quic:
+  initStreamReceiveWindow: 8388608
+  maxStreamReceiveWindow: 8388608
+  initConnReceiveWindow: 20971520
+  maxConnReceiveWindow: 20971520
+  maxIdleTimeout: 60s
+  keepAlivePeriod: 10s
 masquerade:
   type: proxy
   proxy:
-    url: https://127.0.0.1
+    # 伪装站默认维基百科：不跳转、打开就是完整 200 内容、长期稳定；163 等国内大站会 301 跳到自己域名，伪装就失效了
+    url: ${HY2_MASQUERADE_DEFAULT_URL}
     rewriteHost: true
 EOF
     validate_yaml /tmp/hy2-config.yaml || { error "配置校验失败，未写入。"; rm -rf "$workdir"; return 1; }
@@ -56,15 +70,26 @@ EOF
     sysctl -p /etc/sysctl.d/99-hysteria-udp.conf 2>/dev/null || true
     systemctl daemon-reload; systemctl enable --now "$HY2_SERVICE"
   fi
-  set_state hy2_installed 1; set_state hy2_port "$port"; set_state hy2_password "$password"; set_state hy2_domain "$domain"
+  set_state hy2_installed 1; set_state hy2_port "$port"; set_state hy2_password "$password"; set_state hy2_domain "$domain"; set_state hy2_masquerade_url "$HY2_MASQUERADE_DEFAULT_URL"
   hy2_client_config "$domain" "$password" "$port"
   rm -rf "$workdir"; info "Hysteria2 安装完成：$domain:$port（UDP）"
 }
 
 hy2_client_config() { # hy2_client_config <域名> <密码> <端口>
-  local domain="$1" password="$2" port="$3" name uri png
+  local domain="$1" password="$2" port="$3" name uri png hop obfspw
   name="$(node_name Hysteria2 "$domain")"
-  uri="hysteria2://${password}@${domain}:${port}/?sni=${domain}&insecure=0#${name}"
+  uri="hysteria2://${password}@${domain}:${port}/?sni=${domain}&insecure=0"
+  # 端口跳跃开启时带上 mport，客户端才会按范围跳端口
+  if [[ "$(get_state hy2_hop_enabled)" = "1" ]]; then
+    hop="$(get_state hy2_hop_range)"
+    [[ -n "$hop" ]] && uri="${uri}&mport=${hop}"
+  fi
+  # 混淆开启时带上 obfs 参数，和 mport 可同时存在；服务端开了混淆，客户端不带就连不上
+  if [[ "$(get_state hy2_obfs_enabled)" = "1" ]]; then
+    obfspw="$(get_state hy2_obfs_password)"
+    [[ -n "$obfspw" ]] && uri="${uri}&obfs=salamander&obfs-password=${obfspw}"
+  fi
+  uri="${uri}#${name}"
   png="${VPS_TOOLS_CLIENTS}/hy2-${domain}.png"
   printf '%s\n' "$uri" > "${VPS_TOOLS_CLIENTS}/hy2-${domain}.txt"; chmod 600 "${VPS_TOOLS_CLIENTS}/hy2-${domain}.txt"
   set_state hy2_uri "$uri"
@@ -72,20 +97,255 @@ hy2_client_config() { # hy2_client_config <域名> <密码> <端口>
   show_qr "$uri" "$png"
 }
 
+# --- 端口跳跃：UDP 一段端口 REDIRECT 到 Hy2 监听端口，绕开单端口被限速/阻断 ---
+hy2_hop_port() { local p; p="$(get_state hy2_port)"; echo "${p:-$HY2_DEFAULT_PORT}"; }
+
+hy2_hop_range_valid() { # hy2_hop_range_valid <起始-结束>：数字、1-65535、起始<结束
+  local range="$1" start end
+  [[ "$range" =~ ^[0-9]+-[0-9]+$ ]] || return 1
+  start="${range%-*}"; end="${range#*-}"
+  (( 10#$start >= 1 && 10#$end <= 65535 && 10#$start < 10#$end ))
+}
+
+hy2_hop_rules() { # hy2_hop_rules <add|del> <范围> <目标端口>：加/删 REDIRECT 规则的唯一实现，systemd 单元也回调它
+  local action="$1" range="$2" port="$3" tool dport
+  dport="${range/-/:}" # iptables 的端口范围用冒号
+  for tool in iptables ip6tables; do
+    command -v "$tool" >/dev/null 2>&1 || continue
+    if [[ "$DRY_RUN" = "1" ]]; then
+      if [[ "$action" = "add" ]]; then info "[干跑] $tool -t nat -A PREROUTING -p udp --dport $dport -j REDIRECT --to-ports $port"
+      else info "[干跑] $tool -t nat -D PREROUTING -p udp --dport $dport -j REDIRECT --to-ports $port"; fi
+      continue
+    fi
+    if [[ "$action" = "add" ]]; then
+      # 先 -C 查存在就不重复加；ip6tables 失败（无 IPv6 等）不中断
+      "$tool" -t nat -C PREROUTING -p udp --dport "$dport" -j REDIRECT --to-ports "$port" 2>/dev/null \
+        || "$tool" -t nat -A PREROUTING -p udp --dport "$dport" -j REDIRECT --to-ports "$port" 2>/dev/null \
+        || { [[ "$tool" = "iptables" ]] && error "iptables 加端口跳跃规则失败。"; true; }
+    else
+      while "$tool" -t nat -C PREROUTING -p udp --dport "$dport" -j REDIRECT --to-ports "$port" 2>/dev/null; do
+        "$tool" -t nat -D PREROUTING -p udp --dport "$dport" -j REDIRECT --to-ports "$port" 2>/dev/null || break
+      done
+    fi
+  done
+  return 0
+}
+
+hy2_hop_write_unit() { # hy2_hop_write_unit <范围> <目标端口>：开机自动恢复规则，stop 时删规则
+  local range="$1" port="$2"
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 写入 $HY2_HOP_UNIT（ExecStart/ExecStop 回调 hy2_hop_rules add/del $range $port）"
+    info "[干跑] systemctl daemon-reload; systemctl enable $HY2_HOP_SERVICE"
+    return 0
+  fi
+  cat > "$HY2_HOP_UNIT" <<EOF
+[Unit]
+Description=Hysteria2 端口跳跃规则（UDP $range -> $port）
+After=network.target
+Before=${HY2_SERVICE}.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c 'source "${HY2_LIB_DIR}/core.sh"; source "${HY2_LIB_DIR}/hysteria2.sh"; hy2_hop_rules add $range $port'
+ExecStop=/bin/bash -c 'source "${HY2_LIB_DIR}/core.sh"; source "${HY2_LIB_DIR}/hysteria2.sh"; hy2_hop_rules del $range $port'
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload || true
+  systemctl enable "$HY2_HOP_SERVICE" 2>/dev/null || true
+}
+
+hy2_hop_ufw() { # hy2_hop_ufw <allow|delete> <范围>：ufw 没装或没启用就跳过
+  local action="$1" range="$2" dport
+  dport="${range/-/:}" # ufw 的端口范围也用冒号
+  command -v ufw >/dev/null 2>&1 || return 0
+  ufw status 2>/dev/null | grep -q "Status: active" || return 0
+  if [[ "$DRY_RUN" = "1" ]]; then
+    if [[ "$action" = "allow" ]]; then info "[干跑] ufw allow ${dport}/udp"; else info "[干跑] ufw delete allow ${dport}/udp"; fi
+    return 0
+  fi
+  if [[ "$action" = "allow" ]]; then ufw allow "${dport}/udp" >/dev/null 2>&1 || true
+  else ufw delete allow "${dport}/udp" >/dev/null 2>&1 || true; fi
+}
+
+hy2_hop_enable() { # hy2_hop_enable <范围>
+  local range="$1" port old
+  port="$(hy2_hop_port)"
+  step "开启 Hysteria2 端口跳跃：UDP $range 转发到 $port"
+  # 之前开的是另一个范围，先删旧规则再上新规则
+  old="$(get_state hy2_hop_range)"
+  if [[ "$(get_state hy2_hop_enabled)" = "1" && -n "$old" && "$old" != "$range" ]]; then hy2_hop_rules del "$old" "$port"; fi
+  hy2_hop_rules add "$range" "$port"
+  hy2_hop_write_unit "$range" "$port"
+  hy2_hop_ufw allow "$range"
+  set_state hy2_hop_enabled 1; set_state hy2_hop_range "$range"
+  info "端口跳跃已开启：UDP $range -> $port，已设开机自动恢复。"
+  warn "云厂商安全组还要另外放行 UDP $range，本机规则管不到云端。"
+}
+
+hy2_hop_disable() {
+  local range port
+  range="$(get_state hy2_hop_range)"; range="${range:-$HY2_HOP_DEFAULT_RANGE}"
+  port="$(hy2_hop_port)"
+  step "关闭 Hysteria2 端口跳跃"
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] systemctl disable --now $HY2_HOP_SERVICE; rm -f $HY2_HOP_UNIT; systemctl daemon-reload"
+  else
+    systemctl disable --now "$HY2_HOP_SERVICE" 2>/dev/null || true # stop 会先经 ExecStop 删一次规则
+    rm -f "$HY2_HOP_UNIT"; systemctl daemon-reload || true
+  fi
+  hy2_hop_rules del "$range" "$port"
+  hy2_hop_ufw delete "$range"
+  set_state hy2_hop_enabled 0; set_state hy2_hop_range ""
+  info "端口跳跃已关闭。"
+}
+
+hy2_hop_toggle() { # 管理菜单项：开/关端口跳跃，完后重出客户端配置（URI 的 mport 跟着变）
+  local range
+  if [[ "$(get_state hy2_hop_enabled)" = "1" ]]; then
+    echo "端口跳跃当前：已开启，范围 $(get_state hy2_hop_range)"
+    if confirm "要关闭端口跳跃吗？"; then
+      hy2_hop_disable
+      hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)"
+    fi
+    return 0
+  fi
+  echo "端口跳跃当前：未开启。开启后 UDP 一段端口都会转发到 Hy2 的 $(hy2_hop_port) 端口。"
+  read -rp "端口范围（回车用默认 $HY2_HOP_DEFAULT_RANGE）： " range
+  range="${range:-$HY2_HOP_DEFAULT_RANGE}"
+  hy2_hop_range_valid "$range" || { error "范围格式不对：应为 起始-结束（如 30000-39999），数字在 1-65535 内且起始小于结束。"; return 0; }
+  hy2_hop_enable "$range"
+  hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)"
+  return 0
+}
+
+# --- 混淆（Salamander）：只改 config.yaml 的 obfs 段，其他段原样保留 ---
+hy2_obfs_strip() { # hy2_obfs_strip <文件>：去掉顶层 obfs 段，结果打到 stdout
+  awk '/^obfs:/ {skip=1; next} skip && /^[A-Za-z]/ {skip=0} !skip {print}' "$1"
+}
+
+hy2_obfs_apply() { # hy2_obfs_apply <on|off> [混淆密码]：备份 -> 改 obfs 段 -> 校验 -> 原子写 -> 重启
+  local mode="$1" pw="${2:-}" tmp bak
+  if [[ "$DRY_RUN" = "1" ]]; then
+    if [[ "$mode" = "on" ]]; then info "[干跑] 备份 $HY2_CONFIG，写入 obfs 段（type: salamander），校验后 systemctl restart $HY2_SERVICE"
+    else info "[干跑] 备份 $HY2_CONFIG，删除 obfs 段，校验后 systemctl restart $HY2_SERVICE"; fi
+    return 0
+  fi
+  [[ -f "$HY2_CONFIG" ]] || { error "没找到 $HY2_CONFIG，Hysteria2 可能还没安装。"; return 1; }
+  bak="$(backup_file "$HY2_CONFIG" "hy2-obfs")"; [[ -n "$bak" ]] && info "原配置已备份：$bak"
+  tmp="$(mktemp)"
+  hy2_obfs_strip "$HY2_CONFIG" > "$tmp"
+  if [[ "$mode" = "on" ]]; then
+    { echo "obfs:"; echo "  type: salamander"; echo "  salamander:"; echo "    password: $pw"; } >> "$tmp"
+  fi
+  validate_yaml "$tmp" || { error "改完的配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
+  atomic_write "$HY2_CONFIG" "$tmp"; rm -f "$tmp"
+  if systemctl restart "$HY2_SERVICE" 2>/dev/null && systemctl is-active --quiet "$HY2_SERVICE"; then
+    info "Hysteria2 已重启，新配置生效。"
+  else
+    error "Hysteria2 重启失败：配置已写入但可能没生效，请查 systemctl status $HY2_SERVICE。"
+    return 1
+  fi
+}
+
+hy2_obfs_enable() {
+  local pw
+  step "开启 Hysteria2 混淆（Salamander）"
+  pw="$(get_state hy2_obfs_password)"
+  if [[ -z "$pw" ]]; then
+    # 混淆密码独立于登录密码：首次开启随机生成并存状态，之后复用，不重新生成
+    pw="$(openssl rand -hex 16 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    set_state hy2_obfs_password "$pw"
+    info "已生成独立的混淆密码并保存（与登录密码不同）。"
+  else
+    info "复用之前保存的混淆密码。"
+  fi
+  hy2_obfs_apply on "$pw" || return 1
+  set_state hy2_obfs_enabled 1
+  info "混淆已开启。注意：客户端必须换用新配置（带 obfs 参数），旧配置会连不上。"
+}
+
+hy2_obfs_disable() {
+  step "关闭 Hysteria2 混淆"
+  hy2_obfs_apply off || return 1
+  set_state hy2_obfs_enabled 0 # 混淆密码保留，下次开启继续复用
+  info "混淆已关闭。"
+}
+
+hy2_obfs_toggle() { # 管理菜单项：开/关混淆，完后重出客户端配置（URI 的 obfs 参数跟着变）
+  if [[ "$(get_state hy2_obfs_enabled)" = "1" ]]; then
+    echo "混淆当前：已开启（Salamander）"
+    if confirm "要关闭混淆吗？"; then
+      hy2_obfs_disable && hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)"
+    fi
+    return 0
+  fi
+  echo "混淆当前：未开启。开启后服务端 config 加 obfs 段并重启，客户端配置会带 obfs 参数。"
+  if confirm "要开启混淆吗？"; then
+    hy2_obfs_enable && hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)"
+  fi
+  return 0
+}
+
+# --- 改伪装站：只改 config.yaml 里 masquerade.proxy.url 一行，其他段原样保留 ---
+hy2_masquerade_apply() { # hy2_masquerade_apply <伪装站地址>：备份 -> 替换 url 行 -> 校验 -> 原子写 -> 重启
+  local newurl="$1" tmp bak
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 备份 $HY2_CONFIG，把 masquerade 伪装站改为 $newurl，校验后 systemctl restart $HY2_SERVICE"
+    return 0
+  fi
+  [[ -f "$HY2_CONFIG" ]] || { error "没找到 $HY2_CONFIG，Hysteria2 可能还没安装。"; return 1; }
+  bak="$(backup_file "$HY2_CONFIG" "hy2-masquerade")"; [[ -n "$bak" ]] && info "原配置已备份：$bak"
+  tmp="$(mktemp)"
+  # 只换 masquerade 段里的第一条 url 行：靠顶层段名定位，其他段的 url 不动；地址走环境变量传进 awk，避免转义问题
+  MASQ_URL="$newurl" awk '
+    /^[A-Za-z]/ {inm = ($0 ~ /^masquerade:/)}
+    inm && !done && /^[[:space:]]+url[[:space:]]*:/ {match($0, /^[[:space:]]*/); printf "%surl: %s\n", substr($0, 1, RLENGTH), ENVIRON["MASQ_URL"]; done=1; next}
+    {print}
+  ' "$HY2_CONFIG" > "$tmp"
+  grep -qF "url: $newurl" "$tmp" || { error "没在配置的 masquerade 段里找到 url 行，原配置没动。"; rm -f "$tmp"; return 1; }
+  validate_yaml "$tmp" || { error "改完的配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
+  atomic_write "$HY2_CONFIG" "$tmp"; rm -f "$tmp"
+  if systemctl restart "$HY2_SERVICE" 2>/dev/null && systemctl is-active --quiet "$HY2_SERVICE"; then
+    info "Hysteria2 已重启，新配置生效。"
+  else
+    error "Hysteria2 重启失败：配置已写入但可能没生效，请查 systemctl status $HY2_SERVICE。"
+    return 1
+  fi
+}
+
+hy2_masquerade_change() { # 管理菜单项：改伪装站地址
+  local url cur
+  cur="$(get_state hy2_masquerade_url)"
+  echo "伪装站当前：${cur:-（未记录，安装默认 $HY2_MASQUERADE_DEFAULT_URL）}"
+  echo "要选不跳转、打开就是完整内容的站；163 这类会 301 跳到自己域名的站会让伪装失效。"
+  read -rp "新伪装站地址（回车用默认 $HY2_MASQUERADE_DEFAULT_URL）： " url
+  url="${url:-$HY2_MASQUERADE_DEFAULT_URL}"
+  [[ "$url" == https://* ]] || { error "伪装站地址必须以 https:// 开头。"; return 0; }
+  hy2_masquerade_apply "$url" || return 0
+  set_state hy2_masquerade_url "$url"
+  info "伪装站已改为：$url"
+}
+
 hy2_uninstall() {
   step "卸载 Hysteria2（只删 Hy2 自己的服务/配置/二进制）"
+  # 顺带清理端口跳跃：开过或单元文件还在才清，没开过跳过
+  if [[ "$(get_state hy2_hop_enabled)" = "1" || -f "$HY2_HOP_UNIT" ]]; then
+    info "顺带清理端口跳跃规则和 ${HY2_HOP_SERVICE} 单元。"
+    hy2_hop_disable
+  fi
   backup_file "$HY2_CONFIG" "uninstall-hy2"
   echo "将删：$HY2_BIN、$HY2_CONFIG、${HY2_SERVICE}.service"; echo "保留：证书、/opt/vps-tools/、其他协议"
   confirm "确认卸载 Hysteria2 吗？" || return 1
   if [[ "$DRY_RUN" != "1" ]]; then systemctl disable --now "$HY2_SERVICE" 2>/dev/null || true; rm -f "$HY2_BIN" "$HY2_CONFIG" "/etc/systemd/system/${HY2_SERVICE}.service"; systemctl daemon-reload; fi
-  set_state hy2_installed 0; info "Hysteria2 已卸载。"
+  set_state hy2_installed 0; set_state hy2_obfs_enabled 0; info "Hysteria2 已卸载。"
 }
 
 hy2_manage_menu() {
   while true; do
     clear 2>/dev/null || true
-    echo "== 管理 Hysteria2 =="; echo "已安装：$(hy2_installed && echo 是 || echo 否)  运行：$(hy2_running && echo 运行中 || echo 未运行)  端口：$(get_state hy2_port)"
-    echo "1) 查看状态  2) 启动  3) 停止  4) 重启  5) 改密码  6) 改域名  7) 改端口  8) 客户端配置（URI/二维码）  9) 检查修复  10) 卸载  0) 返回"
+    echo "== 管理 Hysteria2 =="; echo "已安装：$(hy2_installed && echo 是 || echo 否)  运行：$(hy2_running && echo 运行中 || echo 未运行)  端口：$(get_state hy2_port)  端口跳跃：$([[ "$(get_state hy2_hop_enabled)" = "1" ]] && echo "开($(get_state hy2_hop_range))" || echo 关)  混淆：$([[ "$(get_state hy2_obfs_enabled)" = "1" ]] && echo 开 || echo 关)"
+    echo "1) 查看状态  2) 启动  3) 停止  4) 重启  5) 改密码  6) 改域名  7) 改端口  8) 客户端配置（URI/二维码）  9) 检查修复  10) 卸载  11) 端口跳跃开关  12) 混淆开关  13) 改伪装站  0) 返回"
     read -rp "选： " c
     case "$c" in
       1) systemctl status "$HY2_SERVICE" --no-pager 2>/dev/null || echo "未安装或无 systemd 状态。"; echo "端口：$(port_status_line "$(get_state hy2_port)" udp) / $(firewall_check "$(get_state hy2_port)")"; pause;;
@@ -96,6 +356,9 @@ hy2_manage_menu() {
       8) hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(get_state hy2_port)"; pause;;
       9) hy2_installed && validate_yaml "$HY2_CONFIG" && info "配置校验通过。" || error "配置或安装有问题，见诊断菜单。"; pause;;
       10) hy2_uninstall; pause;;
+      11) hy2_hop_toggle; pause;;
+      12) hy2_obfs_toggle; pause;;
+      13) hy2_masquerade_change; pause;;
       0) return 0;;
       *) echo "无效选项。";;
     esac
