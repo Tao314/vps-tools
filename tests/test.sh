@@ -21,7 +21,7 @@ for fn in trojan_install xray_install hy2_install bbr_menu warp_menu takeover_me
 done
 # 5. 定稿关键规则
 check "密码默认 16 个 0" "grep -q '0000000000000000' lib/core.sh"
-check "节点名规则" "grep -q 'node_name Trojan' lib/trojan.sh && grep -q 'node_name VLESS-Reality' lib/xray.sh && grep -q 'node_name Hysteria2' lib/hysteria2.sh"
+check "节点名规则" "grep -q 'node_name Trojan' lib/trojan.sh && grep -q 'node_name Xray' lib/xray.sh && grep -q 'node_name Hysteria2' lib/hysteria2.sh"
 check "端口默认" "grep -q '10443' lib/trojan.sh && grep -q '20443' lib/xray.sh && grep -q '30443' lib/hysteria2.sh"
 check "BBR 只写 sysctl.d 配置" "grep -q '99-vps-tools-bbr.conf' lib/bbr.sh"
 check "WARP 全局提示" "grep -q '整机其他出站流量也会走 WARP' lib/warp.sh"

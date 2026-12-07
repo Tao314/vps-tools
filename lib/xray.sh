@@ -227,7 +227,7 @@ xray_client_config() { # xray_client_config <域名> <端口>
     error "请检查 $XRAY_CONFIG 是否完整，或重新安装 Xray 补齐缺失项。"
     return 1
   fi
-  name="$(node_name VLESS-Reality "$domain")"
+  name="$(node_name Xray "$domain")"
   uri="vless://${uuid}@${domain}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pub}&sid=${sid}&type=tcp#${name}"
   png="${VPS_TOOLS_CLIENTS}/xray-${domain}.png"
   printf '%s\n' "$uri" > "${VPS_TOOLS_CLIENTS}/xray-${domain}.txt"; chmod 600 "${VPS_TOOLS_CLIENTS}/xray-${domain}.txt"
