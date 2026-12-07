@@ -71,7 +71,12 @@ takeover_menu() {
     clear 2>/dev/null || true
     echo "== 接管已安装工具 =="
     takeover_detect
-    echo "1) 检测并列出已安装的工具  2) 接管 Trojan  3) 接管 Hysteria2  4) 接管 Xray  5) 诊断损坏的安装  0) 返回"
+    echo "1) 检测并列出已安装的工具"
+    echo "2) 接管 Trojan"
+    echo "3) 接管 Hysteria2"
+    echo "4) 接管 Xray"
+    echo "5) 诊断损坏的安装"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) takeover_detect; pause;;

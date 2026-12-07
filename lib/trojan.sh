@@ -96,7 +96,18 @@ trojan_manage_menu() {
   while true; do
     clear 2>/dev/null || true
     echo "== 管理 Trojan =="; echo "已安装：$(trojan_installed && echo 是 || echo 否)  运行：$(trojan_running && echo 运行中 || echo 未运行)  端口：$(get_state trojan_port)"
-    echo "1) 查看状态  2) 启动  3) 停止  4) 重启  5) 改密码  6) 改域名  7) 改端口  8) 改回落  9) 客户端配置（URI/二维码）  10) 检查修复  11) 卸载  0) 返回"
+    echo "1) 查看状态"
+    echo "2) 启动"
+    echo "3) 停止"
+    echo "4) 重启"
+    echo "5) 改密码"
+    echo "6) 改域名"
+    echo "7) 改端口"
+    echo "8) 改回落"
+    echo "9) 客户端配置（URI/二维码）"
+    echo "10) 检查修复"
+    echo "11) 卸载"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) systemctl status trojan.service --no-pager 2>/dev/null || echo "未安装或无 systemd 状态。"; echo "端口：$(port_status_line "$(get_state trojan_port)" tcp) / $(firewall_check "$(get_state trojan_port)")"; pause;;

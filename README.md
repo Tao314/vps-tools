@@ -98,7 +98,7 @@ lib/warp.sh           # WARP
 lib/takeover.sh       # 接管已安装工具
 lib/backup.sh         # 备份恢复 / 诊断 / 升级 / 全局设置 / 客户端汇总
 tests/test.sh         # 干跑测试（不真装协议、不联网下载）
-VERSION               # 3.0.0
+VERSION               # 版本号 + 发布日期（两行）
 ```
 
 ## 测试

@@ -5,6 +5,7 @@
 set -Eeuo pipefail
 
 VPS_TOOLS_VERSION="3.0.0"
+VPS_TOOLS_RELEASE_DATE="2026-12-07"
 VPS_TOOLS_DIR="${VPS_TOOLS_DIR:-/opt/vps-tools}"
 VPS_TOOLS_STATE="${VPS_TOOLS_DIR}/state.conf"
 VPS_TOOLS_CERTS="${VPS_TOOLS_DIR}/certs"
@@ -149,4 +150,31 @@ show_qr() { # show_qr <uri> <png路径>
 }
 node_name() { # node_name <协议前缀> <域名>，如 Trojan-example.com
   echo "$1-$2"
+}
+
+# --- 版本更新检查：进主菜单前查一次 GitHub 的 VERSION，有新版在菜单顶部提示（选 11 更新）---
+VPS_TOOLS_VERSION_URL="${VPS_TOOLS_VERSION_URL:-https://raw.githubusercontent.com/Tao314/vps-tools/main/VERSION}"
+UPDATE_NOTICE="" # 有新版时存整行提示，菜单每次重绘直接读它，不重复联网
+
+version_update_available() { # version_update_available <本地VERSION内容> <远端VERSION内容> -> 0=有更新（版本行或日期行任一不同）；远端为空/无版本行算无更新
+  local lv ld rv rd
+  lv="$(printf '%s\n' "$1" | sed -n '1p')"; ld="$(printf '%s\n' "$1" | sed -n '2p')"
+  rv="$(printf '%s\n' "$2" | sed -n '1p')"; rd="$(printf '%s\n' "$2" | sed -n '2p')"
+  [[ -n "$rv" ]] || return 1
+  [[ "$lv" != "$rv" || "$ld" != "$rd" ]]
+}
+
+check_latest_version() { # 只查一次，结果存 UPDATE_NOTICE；网络失败/超时静默，干跑不联网
+  UPDATE_NOTICE=""
+  [[ "$DRY_RUN" = "1" ]] && return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  local remote_content rv rd
+  remote_content="$(curl -fsSL --max-time 3 "$VPS_TOOLS_VERSION_URL" 2>/dev/null)" || return 0
+  if version_update_available "${VPS_TOOLS_VERSION}
+${VPS_TOOLS_RELEASE_DATE}" "$remote_content"; then
+    rv="$(printf '%s\n' "$remote_content" | sed -n '1p')"
+    rd="$(printf '%s\n' "$remote_content" | sed -n '2p')"
+    UPDATE_NOTICE="发现新版 v${rv}（${rd}），选 11 更新"
+  fi
+  return 0
 }

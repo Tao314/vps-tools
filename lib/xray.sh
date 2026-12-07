@@ -180,7 +180,16 @@ xray_manage_menu() {
   while true; do
     clear 2>/dev/null || true
     echo "== 管理 Xray =="; echo "已安装：$(xray_installed && echo 是 || echo 否)  运行：$(xray_running && echo 运行中 || echo 未运行)  端口：$(get_state xray_port)"
-    echo "1) 查看状态  2) 启动  3) 停止  4) 重启  5) 改域名  6) 改端口  7) 客户端配置（URI/二维码）  8) 检查修复  9) 卸载  0) 返回"
+    echo "1) 查看状态"
+    echo "2) 启动"
+    echo "3) 停止"
+    echo "4) 重启"
+    echo "5) 改域名"
+    echo "6) 改端口"
+    echo "7) 客户端配置（URI/二维码）"
+    echo "8) 检查修复"
+    echo "9) 卸载"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) systemctl status xray.service --no-pager 2>/dev/null || echo "未安装或无 systemd 状态。"; echo "端口：$(port_status_line "$(get_state xray_port)" tcp)"; pause;;

@@ -155,6 +155,31 @@ check "自愈回填 state 与配置 shortId 一致" "grep -q \"^xray_short_id=$(
 check "自愈改动前有备份" "ls /tmp/vps-tools-xrayheal-backup/xray-heal/*config.json >/dev/null 2>&1"
 check "自愈幂等（第二次跑无变化）" "grep -q XRAY_HEAL_IDEMPOTENT /tmp/vps-tools-xrayheal.out"
 
+# 11. 版本日期 + 打开查新版提示（纯函数不联网）+ 菜单一项一行
+check "VERSION 第一行仍是版本号" "[ \"$(head -n1 VERSION)\" = '3.0.0' ] && [ \"$(sed -n '2p' VERSION)\" = '2026-12-07' ]"
+check "core.sh 版本日期常量与 VERSION 一致" "grep -q 'VPS_TOOLS_RELEASE_DATE=\"2026-12-07\"' lib/core.sh"
+( source lib/core.sh
+  version_update_available "3.0.0
+2026-12-07" "3.0.0
+2026-12-07" && echo SAME_BAD || echo SAME_OK
+  version_update_available "3.0.0
+2026-12-07" "3.1.0
+2026-12-08" && echo VERUP_OK || echo VERUP_BAD
+  version_update_available "3.0.0
+2026-12-07" "3.0.0
+2026-12-09" && echo DATEUP_OK || echo DATEUP_BAD
+  version_update_available "3.0.0
+2026-12-07" "" && echo EMPTY_BAD || echo EMPTY_OK
+) >/tmp/vps-tools-vercheck.out 2>&1
+check "查更新纯函数：内容相同无更新" "grep -q SAME_OK /tmp/vps-tools-vercheck.out"
+check "查更新纯函数：远端版本更高有更新" "grep -q VERUP_OK /tmp/vps-tools-vercheck.out"
+check "查更新纯函数：同版本日期更新也有更新" "grep -q DATEUP_OK /tmp/vps-tools-vercheck.out"
+check "查更新纯函数：远端为空无更新" "grep -q EMPTY_OK /tmp/vps-tools-vercheck.out"
+check "干跑查更新不联网不提示" "( export VPS_TOOLS_DRY_RUN=1; source lib/core.sh; check_latest_version; [ -z \"\$UPDATE_NOTICE\" ] )"
+check "干跑主菜单顶部带发布日期" "printf '0\n' | VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-test bash vps-tools.sh 2>/dev/null | grep -q 'v3.0.0 · 2026-12-07'"
+check "菜单一项一行：旧挤行已拆" "! grep -q '更新脚本本体  2)' lib/backup.sh && ! grep -q '安装 Trojan（10443/TCP）  2)' vps-tools.sh && ! grep -q '查看状态  2) 启动' lib/trojan.sh lib/xray.sh lib/hysteria2.sh"
+check "菜单一项一行：单项独立成行" "grep -q 'echo \"1) 更新脚本本体\"' lib/backup.sh && grep -q 'echo \"5) 配置迁移检查\"' lib/backup.sh && grep -q 'echo \"13) 改伪装站\"' lib/hysteria2.sh && grep -q 'echo \"1) FQ（默认）\"' lib/bbr.sh"
+
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -51,7 +51,10 @@ bbr_menu() {
       2) echo "可用：$(bbr_available_algos | tr '\n' ' ')"; read -rp "算法： " a; bbr_apply "$a" "$(bbr_current_qdisc)"; pause;;
       3) bbr_apply cubic fq; info "已回到 Cubic。"; pause;;
       4) echo "算法：$(bbr_current)"; echo "默认队列：$(bbr_current_qdisc)"; echo "实际网卡队列：$(bbr_nic_qdisc)"; echo "配置文件：$BBR_CONF"; [[ -f "$BBR_CONF" ]] && cat "$BBR_CONF"; pause;;
-      5) echo "1) FQ（默认） 2) FQ-Codel 3) FQ-PIE 4) CAKE"; read -rp "选： " q
+      5) echo "1) FQ（默认）"
+      echo "2) FQ-Codel"
+      echo "3) FQ-PIE"
+      echo "4) CAKE"; read -rp "选： " q
          case "$q" in 1) bbr_apply "$(bbr_current)" fq;; 2) bbr_apply "$(bbr_current)" fq_codel;; 3) bbr_apply "$(bbr_current)" fq_pie;; 4) bbr_apply "$(bbr_current)" cake;; *) echo "无效。"; esac; pause;;
       6) echo "--- ping 1.1.1.1 ---"; ping -c 3 -W 2 1.1.1.1 2>/dev/null || echo "ping 失败"; echo "--- ss 监听 ---"; ss -tln 2>/dev/null | head -20; pause;;
       0) return 0;;

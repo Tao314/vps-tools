@@ -33,7 +33,10 @@ backup_menu() {
     clear 2>/dev/null || true
     echo "== 备份与恢复 =="; echo "备份目录：$VPS_TOOLS_BACKUP_DIR（保留最新 10 份）"
     ls -lt "${VPS_TOOLS_BACKUP_DIR}"/backup-*.tar.gz 2>/dev/null | head -10 || echo "暂无备份。"
-    echo "1) 立即备份  2) 恢复备份  3) 下载备份（列出路径）  0) 返回"
+    echo "1) 立即备份"
+    echo "2) 恢复备份"
+    echo "3) 下载备份（列出路径）"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) do_backup manual; pause;;
@@ -49,7 +52,11 @@ diagnose_menu() {
   while true; do
     clear 2>/dev/null || true
     echo "== 日志与诊断 =="
-    echo "1) 查看各协议状态  2) 端口三层检查  3) 查看日志  4) 诊断损坏的安装  0) 返回"
+    echo "1) 查看各协议状态"
+    echo "2) 端口三层检查"
+    echo "3) 查看日志"
+    echo "4) 诊断损坏的安装"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) for s in trojan xray hysteria-server; do echo "$s：$(systemctl is-active "$s" 2>/dev/null || echo 未安装/未运行)"; done
@@ -70,7 +77,10 @@ settings_menu() {
     clear 2>/dev/null || true
     echo "== 全局设置 =="
     echo "当前域名：$(get_state domain)  Trojan 端口：$(get_state trojan_port)  Xray 端口：$(get_state xray_port)  Hy2 端口：$(get_state hy2_port)"
-    echo "1) 改域名（三个协议客户端配置一起重新生成）  2) 改默认端口  3) 查看当前配置  0) 返回"
+    echo "1) 改域名（三个协议客户端配置一起重新生成）"
+    echo "2) 改默认端口"
+    echo "3) 查看当前配置"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) read -rp "新域名： " d; valid_domain "$d" && domain_resolves_to_local "$d" && { set_state domain "$d"; regenerate_all_clients; } || error "域名无效或解析不对。"; pause;;
@@ -118,8 +128,13 @@ migrate_config() { # migrate_config <旧版本>：配置格式变了才走，迁
 upgrade_menu() {
   while true; do
     clear 2>/dev/null || true
-    echo "== 更新 vps-tools =="; echo "当前版本：$VPS_TOOLS_VERSION"
-    echo "1) 更新脚本本体  2) 更新 Trojan 核心  3) 更新 Xray 核心  4) 更新 Hysteria2 核心  5) 配置迁移检查  0) 返回"
+    echo "== 更新 vps-tools =="; echo "当前版本：v$VPS_TOOLS_VERSION · $VPS_TOOLS_RELEASE_DATE"
+    echo "1) 更新脚本本体"
+    echo "2) 更新 Trojan 核心"
+    echo "3) 更新 Xray 核心"
+    echo "4) 更新 Hysteria2 核心"
+    echo "5) 配置迁移检查"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) upgrade_script; pause;; 2) upgrade_core trojan; pause;; 3) upgrade_core xray; pause;; 4) upgrade_core hy2; pause;;

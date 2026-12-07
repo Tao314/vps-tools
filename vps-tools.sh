@@ -109,7 +109,10 @@ install_menu() {
   while true; do
     clear 2>/dev/null || true
     echo "== 安装协议 =="
-    echo "1) 安装 Trojan（10443/TCP）  2) 安装 Xray（20443/TCP，VLESS+Reality+Vision）  3) 安装 Hysteria2（30443/UDP）  0) 返回"
+    echo "1) 安装 Trojan（10443/TCP）"
+    echo "2) 安装 Xray（20443/TCP，VLESS+Reality+Vision）"
+    echo "3) 安装 Hysteria2（30443/UDP）"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) install_wizard trojan; pause;;
@@ -125,7 +128,10 @@ manage_menu() {
   while true; do
     clear 2>/dev/null || true
     echo "== 管理已安装协议 =="
-    echo "1) 管理 Trojan  2) 管理 Xray  3) 管理 Hysteria2  0) 返回"
+    echo "1) 管理 Trojan"
+    echo "2) 管理 Xray"
+    echo "3) 管理 Hysteria2"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) trojan_manage_menu;; 2) xray_manage_menu;; 3) hy2_manage_menu;;
@@ -138,10 +144,12 @@ manage_menu() {
 main_menu() {
   require_root; ensure_dirs; detect_os_arch
   set_state config_version "${VPS_TOOLS_VERSION}" 2>/dev/null || true
+  check_latest_version
   while true; do
     clear 2>/dev/null || true
     echo "========================================"
-    echo "  vps-tools v${VPS_TOOLS_VERSION}  集成版"
+    echo "  vps-tools v${VPS_TOOLS_VERSION} · ${VPS_TOOLS_RELEASE_DATE}  集成版"
+    [[ -n "$UPDATE_NOTICE" ]] && echo -e "${YELLOW}  $UPDATE_NOTICE${RESET}"
     echo "  Trojan / Xray / Hysteria2 统一管理"
     echo "========================================"
     echo "1) 查看状态与客户端配置"

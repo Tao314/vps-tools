@@ -416,7 +416,20 @@ hy2_manage_menu() {
     hy2_heal_state
     clear 2>/dev/null || true
     echo "== 管理 Hysteria2 =="; echo "已安装：$(hy2_installed && echo 是 || echo 否)  运行：$(hy2_running && echo 运行中 || echo 未运行)  端口：$(get_state hy2_port)  端口跳跃：$([[ "$(get_state hy2_hop_enabled)" = "1" ]] && echo "开($(get_state hy2_hop_range))" || echo 关)  混淆：$([[ "$(get_state hy2_obfs_enabled)" = "1" ]] && echo 开 || echo 关)"
-    echo "1) 查看状态  2) 启动  3) 停止  4) 重启  5) 改密码  6) 改域名  7) 改端口  8) 客户端配置（URI/二维码）  9) 检查修复  10) 卸载  11) 端口跳跃开关  12) 混淆开关  13) 改伪装站  0) 返回"
+    echo "1) 查看状态"
+    echo "2) 启动"
+    echo "3) 停止"
+    echo "4) 重启"
+    echo "5) 改密码"
+    echo "6) 改域名"
+    echo "7) 改端口"
+    echo "8) 客户端配置（URI/二维码）"
+    echo "9) 检查修复"
+    echo "10) 卸载"
+    echo "11) 端口跳跃开关"
+    echo "12) 混淆开关"
+    echo "13) 改伪装站"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) systemctl status "$HY2_SERVICE" --no-pager 2>/dev/null || echo "未安装或无 systemd 状态。"; echo "端口：$(port_status_line "$(get_state hy2_port)" udp) / $(firewall_check "$(get_state hy2_port)")"; pause;;

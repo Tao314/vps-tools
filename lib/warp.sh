@@ -45,13 +45,22 @@ warp_menu() {
     echo "== WARP 出站 =="
     echo "定位：给服务器出站走 Cloudflare 出口 IP（换干净出口 IP、补 IPv4/IPv6、绕开对机房 IP 的封锁），跟 Trojan/Xray（给别人连进来）不是一回事。"
     warp_status
-    echo "1) 安装 WARP  2) 卸载 WARP  3) 开 / 关  4) 全局与非全局切换  5) IPv4/IPv6 优先切换  6) 换 IP  7) 看状态  8) Xray 联动（指定域名走 WARP）  0) 返回"
+    echo "1) 安装 WARP"
+    echo "2) 卸载 WARP"
+    echo "3) 开 / 关"
+    echo "4) 全局与非全局切换"
+    echo "5) IPv4/IPv6 优先切换"
+    echo "6) 换 IP"
+    echo "7) 看状态"
+    echo "8) Xray 联动（指定域名走 WARP）"
+    echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) warp_install; pause;;
       2) confirm "确认卸载 WARP 吗？" && { [[ "$DRY_RUN" != "1" ]] && warp-go uninstall 2>/dev/null || true; info "WARP 已卸载。"; }; pause;;
       3) echo "用 warp-go 开/关（warp-go on|off），或按提示操作。"; [[ "$DRY_RUN" != "1" ]] && warp-go --help 2>/dev/null | head -20; pause;;
-      4) echo "1) 切全局（整机出站都走 WARP） 2) 切非全局"; read -rp "选： " g; [[ "$g" = "1" ]] && warp_set_global on || warp_set_global off; pause;;
+      4) echo "1) 切全局（整机出站都走 WARP）"
+      echo "2) 切非全局"; read -rp "选： " g; [[ "$g" = "1" ]] && warp_set_global on || warp_set_global off; pause;;
       5) echo "IPv4/IPv6 优先切换由 warp-go 管理（warp-go --help 查看）。"; pause;;
       6) [[ "$DRY_RUN" != "1" ]] && warp-go change-ip 2>/dev/null || info "[干跑] 换 IP"; warp_status; pause;;
       7) warp_status; pause;;
