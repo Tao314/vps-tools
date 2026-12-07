@@ -156,6 +156,102 @@ check "自愈回填 state 与配置 shortId 一致" "grep -q \"^xray_short_id=$(
 check "自愈改动前有备份" "ls /tmp/vps-tools-xrayheal-backup/xray-heal/*config.json >/dev/null 2>&1"
 check "自愈幂等（第二次跑无变化）" "grep -q XRAY_HEAL_IDEMPOTENT /tmp/vps-tools-xrayheal.out"
 
+# 10b. Xray 老装状态自愈：state 全空时从 config 回读 port/uuid/SNI，公钥由私钥推导；缺项拒绝生成链接
+# 测试密钥对：私钥 bytes(1..32)，公钥由独立实现的 X25519（已用 RFC 7748 向量校验）预先算好，
+# 测试环境没有真 xray 二进制，用桩脚本模拟 `xray x25519 -i <私钥>` 的输出格式（Private key:/Password: 两行）
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-xraystate VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-xraystate-backup
+  rm -rf /tmp/vps-tools-xraystate /tmp/vps-tools-xraystate-backup; mkdir -p /tmp/vps-tools-xraystate/bin
+  source lib/core.sh; source lib/xray.sh
+  XRAY_CONFIG=/tmp/vps-tools-xraystate/config.json
+  XRAY_BIN=/tmp/vps-tools-xraystate/bin/xray
+  cat > "$XRAY_BIN" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" = "x25519" && "$2" = "-i" && "$3" = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA" ]]; then
+  echo "Private key: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+  echo "Password: B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw"
+  exit 0
+fi
+exit 1
+STUB
+  chmod +x "$XRAY_BIN"
+  cat > "$XRAY_CONFIG" <<'JSON'
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [{
+    "port": 20443, "protocol": "vless",
+    "settings": { "clients": [{ "id": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision" }], "decryption": "none" },
+    "streamSettings": {
+      "network": "tcp",
+      "security": "reality",
+      "realitySettings": {
+        "show": false, "dest": "www.microsoft.com:443", "xver": 0,
+        "serverNames": ["www.microsoft.com"],
+        "privateKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA", "shortIds": ["", "0123456789abcdef"]
+      }
+    }
+  }],
+  "outbounds": [
+    { "protocol": "freedom", "tag": "direct" },
+    { "protocol": "blackhole", "tag": "blocked" }
+  ]
+}
+JSON
+  xray_heal_config
+  xray_heal_state
+  echo "ST_PORT=$(get_state xray_port)"
+  echo "ST_UUID=$(get_state xray_uuid)"
+  echo "ST_SNI=$(get_state xray_sni)"
+  echo "ST_PUB=$(get_state xray_public_key)"
+  xray_client_config example.com ""
+  set_state xray_port 31001
+  xray_heal_state
+  echo "ST_PORT_KEEP=$(get_state xray_port)"
+) >/tmp/vps-tools-xraystate.out 2>&1
+check "状态自愈回填端口" "grep -q '^ST_PORT=20443$' /tmp/vps-tools-xraystate.out"
+check "状态自愈回填 UUID" "grep -q '^ST_UUID=11111111-2222-3333-4444-555555555555$' /tmp/vps-tools-xraystate.out"
+check "状态自愈回填 SNI" "grep -q '^ST_SNI=www.microsoft.com$' /tmp/vps-tools-xraystate.out"
+check "状态自愈公钥由私钥正确推导（测试向量）" "grep -q '^ST_PUB=B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw$' /tmp/vps-tools-xraystate.out"
+check "状态自愈后生成的链接四项齐全" "grep -q '^vless://11111111-2222-3333-4444-555555555555@example.com:20443?' /tmp/vps-tools-xraystate/clients/xray-example.com.txt && grep -q 'pbk=B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw' /tmp/vps-tools-xraystate/clients/xray-example.com.txt"
+check "状态自愈不覆盖已有值" "grep -q '^ST_PORT_KEEP=31001$' /tmp/vps-tools-xraystate.out"
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-xraynone VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-xraynone-backup
+  rm -rf /tmp/vps-tools-xraynone /tmp/vps-tools-xraynone-backup; mkdir -p /tmp/vps-tools-xraynone
+  source lib/core.sh; source lib/xray.sh
+  XRAY_CONFIG=/tmp/vps-tools-xraynone/config.json
+  xray_client_config example.com ""
+) >/tmp/vps-tools-xraynone.out 2>&1
+check "无配置无状态时拒绝生成并逐项列出缺失" "grep -q '已拒绝生成' /tmp/vps-tools-xraynone.out && grep -q 'UUID' /tmp/vps-tools-xraynone.out && grep -q '公钥' /tmp/vps-tools-xraynone.out && grep -q '端口' /tmp/vps-tools-xraynone.out && grep -q 'shortId' /tmp/vps-tools-xraynone.out && ! ls /tmp/vps-tools-xraynone/clients/xray-*.txt >/dev/null 2>&1"
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-xraybad VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-xraybad-backup
+  rm -rf /tmp/vps-tools-xraybad /tmp/vps-tools-xraybad-backup; mkdir -p /tmp/vps-tools-xraybad/bin
+  source lib/core.sh; source lib/xray.sh
+  XRAY_CONFIG=/tmp/vps-tools-xraybad/config.json
+  XRAY_BIN=/tmp/vps-tools-xraybad/bin/xray
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
+  cat > "$XRAY_CONFIG" <<'JSON'
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [{
+    "port": 20443, "protocol": "vless",
+    "settings": { "clients": [{ "id": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision" }], "decryption": "none" },
+    "streamSettings": {
+      "network": "tcp",
+      "security": "reality",
+      "realitySettings": {
+        "show": false, "dest": "www.microsoft.com:443", "xver": 0,
+        "serverNames": ["www.microsoft.com"],
+        "privateKey": "not-a-real-key", "shortIds": ["abcd1234abcd1234"]
+      }
+    }
+  }],
+  "outbounds": [
+    { "protocol": "freedom", "tag": "direct" },
+    { "protocol": "blackhole", "tag": "blocked" }
+  ]
+}
+JSON
+  xray_client_config example.com ""
+) >/tmp/vps-tools-xraybad.out 2>&1
+check "私钥推导不出公钥时拒绝生成并只报缺公钥" "grep -q '已拒绝生成' /tmp/vps-tools-xraybad.out && grep -q '公钥' /tmp/vps-tools-xraybad.out && ! grep -q '缺关键项：.*shortId' /tmp/vps-tools-xraybad.out && ! ls /tmp/vps-tools-xraybad/clients/xray-*.txt >/dev/null 2>&1"
+
 # 11. 版本日期 + 打开查新版提示（纯函数不联网）+ 菜单一项一行
 check "VERSION 第一行仍是版本号" "[ \"$(head -n1 VERSION)\" = '3.0.0' ] && [ \"$(sed -n '2p' VERSION)\" = '2026-12-07' ]"
 check "core.sh 版本日期常量与 VERSION 一致" "grep -q 'VPS_TOOLS_RELEASE_DATE=\"2026-12-07\"' lib/core.sh"

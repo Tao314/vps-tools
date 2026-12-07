@@ -19,6 +19,12 @@ xray_gen_short_id() { # 16 位十六进制随机 shortId（REALITY 的 shortId �
   if command -v openssl >/dev/null 2>&1; then openssl rand -hex 8; else od -An -tx1 -N8 /dev/urandom | tr -d ' \n'; fi
 }
 
+xray_pubkey_from_private() { # <私钥> -> 公钥（用 xray 本体推导；二进制不在或推导失败就输出空，绝不瞎填）
+  local priv="$1"
+  [[ -n "$priv" && -x "$XRAY_BIN" ]] || return 0
+  "$XRAY_BIN" x25519 -i "$priv" 2>/dev/null | awk '/^(Password|Public key):/{v=$NF} END{if (v) print v}' || true
+}
+
 # --- 老装自愈：serverNames 收敛为只留 SNI（dest 借的真站证书 SAN 里没有用户域名，混填无效）；
 # --- shortIds 去空值；旧模式（只有空值和/或写死的 0123456789abcdef、没有自定义值）整组换成随机值，
 # --- 有自定义值则只保留自定义值。幂等：没改动不备份不重启；真改动才备份 -> 校验 -> 写回 -> 运行中才重启 ---
@@ -74,6 +80,58 @@ PYEOF
     error "修正后的 Xray 配置校验没过，原配置没动。"
   fi
   rm -f "$tmp"
+}
+
+# --- 老装自愈（状态侧）：state 里 port/uuid/SNI/公钥缺哪项就从现有 config 回读哪项，只填空缺、已有值不覆盖；
+# --- 公钥不存明文回读，而是拿 config 里的私钥用 xray 本体推导，推导失败就留空（后面生成链接时会拒绝并报缺公钥）---
+xray_heal_state() {
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 检查 $XRAY_CONFIG：state 缺端口/UUID/SNI 时从配置回读，公钥由私钥推导，只填空缺项"
+    return 0
+  fi
+  [[ -f "$XRAY_CONFIG" ]] || return 0
+  local out k v port="" uuid="" csni="" priv="" pub=""
+  out="$(python3 - "$XRAY_CONFIG" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+vals = {"port": "", "uuid": "", "sni": "", "priv": ""}
+for ib in cfg.get("inbounds", []):
+    rs = (ib.get("streamSettings") or {}).get("realitySettings")
+    if not rs:
+        continue
+    vals["port"] = str(ib.get("port") or "")
+    clients = (ib.get("settings") or {}).get("clients") or []
+    if clients:
+        vals["uuid"] = str(clients[0].get("id") or "")
+    names = rs.get("serverNames") or []
+    if names:
+        vals["sni"] = str(names[0] or "")
+    vals["priv"] = str(rs.get("privateKey") or "")
+    break
+for k in ("port", "uuid", "sni", "priv"):
+    print(k + "=" + vals[k])
+PYEOF
+)"
+  [[ -n "$out" ]] || return 0
+  while IFS='=' read -r k v; do
+    case "$k" in
+      port) port="$v";; uuid) uuid="$v";; sni) csni="$v";; priv) priv="$v";;
+    esac
+  done <<< "$out"
+  if [[ -z "$(get_state xray_port)" && -n "$port" ]]; then set_state xray_port "$port"; info "状态里的 Xray 端口是空的，已从配置回读：$port"; fi
+  if [[ -z "$(get_state xray_uuid)" && -n "$uuid" ]]; then set_state xray_uuid "$uuid"; info "状态里的 Xray UUID 是空的，已从配置回读并保存。"; fi
+  if [[ -z "$(get_state xray_sni)" && -n "$csni" ]]; then set_state xray_sni "$csni"; info "状态里的 Xray SNI 是空的，已从配置回读：$csni"; fi
+  if [[ -z "$(get_state xray_public_key)" ]]; then
+    [[ -n "$priv" ]] || priv="$(get_state xray_private_key)"
+    if [[ -n "$priv" ]]; then
+      pub="$(xray_pubkey_from_private "$priv")"
+      if [[ -n "$pub" ]]; then set_state xray_public_key "$pub"; info "状态里的 Xray 公钥是空的，已由配置里的私钥推导并保存。"; fi
+    fi
+  fi
+  return 0
 }
 
 xray_install() { # xray_install <域名> <端口>
@@ -140,21 +198,29 @@ EOF
 }
 
 xray_client_config() { # xray_client_config <域名> <端口>
-  local domain="$1" port="$2" name uri png sid
-  sid="$(get_state xray_short_id)"
-  # 状态里没有 shortId 就先自愈：老装从现有 config 回读（旧模式会整组换随机值）回填状态，再读一次
-  if [[ -z "$sid" ]]; then xray_heal_config; sid="$(get_state xray_short_id)"; fi
-  if [[ -z "$sid" ]]; then
-    error "客户端配置缺关键项：shortId——已拒绝生成分享链接和二维码。"
-    error "请检查 $XRAY_CONFIG 里的 shortIds 是否完整，或重新安装 Xray 生成新的 shortId。"
+  local domain="$1" port="${2:-}" name uri png sid uuid pub sni missing=""
+  # 先自愈：状态里没有 shortId 就先跑配置自愈（老装从现有 config 回读，旧模式会整组换随机值），
+  # 再回读状态补齐 port/uuid/SNI/公钥，最后统一校验四项关键值
+  if [[ -z "$(get_state xray_short_id)" ]]; then xray_heal_config; fi
+  xray_heal_state
+  uuid="$(get_state xray_uuid)"; pub="$(get_state xray_public_key)"; sid="$(get_state xray_short_id)"; sni="$(get_state xray_sni)"
+  [[ -n "$port" ]] || port="$(get_state xray_port)"
+  # UUID/公钥/端口/shortId 缺任何一项都拒绝生成：空值拼出来是 vless://@域名:?pbk=&… 的废链接，二维码扫了也连不上
+  [[ -n "$uuid" ]] || missing="${missing}UUID "
+  [[ -n "$pub" ]] || missing="${missing}公钥 "
+  [[ -n "$port" ]] || missing="${missing}端口 "
+  [[ -n "$sid" ]] || missing="${missing}shortId "
+  if [[ -n "$missing" ]]; then
+    error "客户端配置缺关键项：${missing}——已拒绝生成分享链接和二维码。"
+    error "请检查 $XRAY_CONFIG 是否完整，或重新安装 Xray 补齐缺失项。"
     return 1
   fi
   name="$(node_name VLESS-Reality "$domain")"
-  uri="vless://$(get_state xray_uuid)@${domain}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(get_state xray_sni)&fp=chrome&pbk=$(get_state xray_public_key)&sid=${sid}&type=tcp#${name}"
+  uri="vless://${uuid}@${domain}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pub}&sid=${sid}&type=tcp#${name}"
   png="${VPS_TOOLS_CLIENTS}/xray-${domain}.png"
   printf '%s\n' "$uri" > "${VPS_TOOLS_CLIENTS}/xray-${domain}.txt"; chmod 600 "${VPS_TOOLS_CLIENTS}/xray-${domain}.txt"
   set_state xray_uri "$uri"
-  echo "Xray 客户端名称：$name"; echo "分享链接：$uri"; echo "注意：连接地址是 $domain，握手 SNI 是 $(get_state xray_sni)（Reality 借用真站握手，不用自己的证书）。"
+  echo "Xray 客户端名称：$name"; echo "分享链接：$uri"; echo "注意：连接地址是 $domain，握手 SNI 是 ${sni}（Reality 借用真站握手，不用自己的证书）。"
   show_qr "$uri" "$png"
 }
 
@@ -175,8 +241,9 @@ xray_uninstall() {
 }
 
 xray_manage_menu() {
-  # 老装进菜单先自愈：serverNames 收敛 + shortIds 去空值/旧模式换随机（幂等，有改动才备份+重启）
-  if xray_installed; then xray_heal_config; fi
+  # 老装进菜单先自愈：serverNames 收敛 + shortIds 去空值/旧模式换随机（幂等，有改动才备份+重启），
+  # 再把 state 里缺的端口/UUID/SNI/公钥从配置回读补齐，菜单顶部端口和生成链接才有真值可用
+  if xray_installed; then xray_heal_config; xray_heal_state; fi
   while true; do
     clear 2>/dev/null || true
     echo "== 管理 Xray =="; echo "已安装：$(xray_installed && echo 是 || echo 否)  运行：$(xray_running && echo 运行中 || echo 未运行)  端口：$(get_state xray_port)"
