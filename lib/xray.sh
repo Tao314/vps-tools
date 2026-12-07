@@ -15,6 +15,67 @@ XRAY_DEFAULT_SNI="www.microsoft.com"
 xray_installed() { [[ -x "$XRAY_BIN" && -f "$XRAY_CONFIG" ]]; }
 xray_running() { systemctl is-active --quiet xray.service 2>/dev/null; }
 
+xray_gen_short_id() { # 16 位十六进制随机 shortId（REALITY 的 shortId 上限就是 8 字节）
+  if command -v openssl >/dev/null 2>&1; then openssl rand -hex 8; else od -An -tx1 -N8 /dev/urandom | tr -d ' \n'; fi
+}
+
+# --- 老装自愈：serverNames 收敛为只留 SNI（dest 借的真站证书 SAN 里没有用户域名，混填无效）；
+# --- shortIds 去空值；旧模式（只有空值和/或写死的 0123456789abcdef、没有自定义值）整组换成随机值，
+# --- 有自定义值则只保留自定义值。幂等：没改动不备份不重启；真改动才备份 -> 校验 -> 写回 -> 运行中才重启 ---
+xray_heal_config() {
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 检查 $XRAY_CONFIG：serverNames 收敛为只留 SNI、shortIds 去空值（旧模式整组换随机值），有改动才备份并重启"
+    return 0
+  fi
+  [[ -f "$XRAY_CONFIG" ]] || return 0
+  local sni tmp py out changed sid bak
+  sni="$(get_state xray_sni)"; [[ -n "$sni" ]] || sni="$XRAY_DEFAULT_SNI"
+  tmp="$(mktemp)"; py="$(mktemp)"
+  cat > "$py" <<'PYEOF'
+import json, sys
+src, dst, sni, cand = sys.argv[1:5]
+try:
+    cfg = json.load(open(src))
+except Exception:
+    sys.exit(1)
+changed = False
+final = ""
+for ib in cfg.get("inbounds", []):
+    rs = (ib.get("streamSettings") or {}).get("realitySettings")
+    if not rs:
+        continue
+    if rs.get("serverNames") != [sni]:
+        rs["serverNames"] = [sni]; changed = True
+    raw = rs.get("shortIds") or []
+    custom = [x for x in raw if x and x != "0123456789abcdef"]
+    ids = custom if custom else [cand]
+    if ids != raw:
+        rs["shortIds"] = ids; changed = True
+    if not final:
+        final = ids[0]
+with open(dst, "w") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False); f.write("\n")
+print(("1" if changed else "0") + " " + final)
+PYEOF
+  out="$(python3 "$py" "$XRAY_CONFIG" "$tmp" "$sni" "$(xray_gen_short_id)" 2>/dev/null || true)"
+  rm -f "$py"
+  if [[ -z "$out" ]]; then rm -f "$tmp"; return 0; fi
+  changed="${out%% *}"; sid="${out#* }"
+  if [[ -n "$sid" && -z "$(get_state xray_short_id)" ]]; then
+    set_state xray_short_id "$sid"; info "状态里的 Xray shortId 是空的，已从配置回读并保存。"
+  fi
+  if [[ "$changed" != "1" ]]; then rm -f "$tmp"; return 0; fi
+  bak="$(backup_file "$XRAY_CONFIG" "xray-heal")"; [[ -n "$bak" ]] && info "修正 Xray 配置前已备份原配置：$bak"
+  if validate_json "$tmp"; then
+    atomic_write "$XRAY_CONFIG" "$tmp"
+    info "已修正 Xray 配置：serverNames 只留 $sni，shortIds 已去空值（旧模式已整组换成随机值）。"
+    if xray_running; then systemctl restart xray.service || true; info "Xray 已重启，修正生效；旧链接失效，用菜单 7) 重新生成客户端配置导入。"; fi
+  else
+    error "修正后的 Xray 配置校验没过，原配置没动。"
+  fi
+  rm -f "$tmp"
+}
+
 xray_install() { # xray_install <域名> <端口>
   local domain="$1" port="${2:-$XRAY_DEFAULT_PORT}" uuid sni="$XRAY_DEFAULT_SNI"
   step "安装 Xray v${XRAY_VERSION}（VLESS + Reality + Vision）"
@@ -24,13 +85,15 @@ xray_install() { # xray_install <域名> <端口>
   local url="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/${zip}"
   local workdir; workdir="$(mktemp -d /tmp/xray-install.XXXXXX)"
   download_verify "$url" "-" "$workdir/$zip" || { rm -rf "$workdir"; return 1; }
-  local priv pub
+  local priv pub sid
+  sid="$(xray_gen_short_id)"
   if [[ "$DRY_RUN" != "1" ]]; then
     command -v unzip >/dev/null 2>&1 || apt-get install -y unzip
     unzip -o -q "$workdir/$zip" -d "$workdir" && install -m 755 "$workdir/xray" "$XRAY_BIN"
     read -r priv pub <<< "$("$XRAY_BIN" x25519 2>/dev/null | awk '/Private/{p=$NF} /Password/{print p" "$NF}' || echo "dryrun-priv dryrun-pub")"
     mkdir -p "$(dirname "$XRAY_CONFIG")"
-    cat > /tmp/xray-config.json <<EOF
+  else priv="dryrun-priv"; pub="dryrun-pub"; fi
+  cat > /tmp/xray-config.json <<EOF
 {
   "log": { "loglevel": "warning" },
   "inbounds": [{
@@ -41,8 +104,8 @@ xray_install() { # xray_install <域名> <端口>
       "security": "reality",
       "realitySettings": {
         "show": false, "dest": "${sni}:443", "xver": 0,
-        "serverNames": ["$domain", "$sni"],
-        "privateKey": "$priv", "shortIds": ["", "0123456789abcdef"]
+        "serverNames": ["$sni"],
+        "privateKey": "$priv", "shortIds": ["$sid"]
       }
     }
   }],
@@ -52,7 +115,8 @@ xray_install() { # xray_install <域名> <端口>
   ]
 }
 EOF
-    validate_json /tmp/xray-config.json || { error "配置校验失败，未写入。"; rm -rf "$workdir"; return 1; }
+  validate_json /tmp/xray-config.json || { error "配置校验失败，未写入。"; rm -rf "$workdir"; return 1; }
+  if [[ "$DRY_RUN" != "1" ]]; then
     atomic_write "$XRAY_CONFIG" /tmp/xray-config.json
     cat > "$XRAY_SERVICE" <<EOF
 [Unit]
@@ -66,17 +130,27 @@ Restart=on-failure
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload; systemctl enable --now xray.service
-  else priv="dryrun-priv"; pub="dryrun-pub"; fi
+  else
+    info "[干跑] 配置模板已渲染到 /tmp/xray-config.json，未写入 $XRAY_CONFIG、未建服务"
+  fi
   set_state xray_installed 1; set_state xray_port "$port"; set_state xray_uuid "$uuid"
-  set_state xray_private_key "$priv"; set_state xray_public_key "$pub"; set_state xray_sni "$sni"; set_state xray_domain "$domain"
+  set_state xray_private_key "$priv"; set_state xray_public_key "$pub"; set_state xray_sni "$sni"; set_state xray_domain "$domain"; set_state xray_short_id "$sid"
   xray_client_config "$domain" "$port"
   rm -rf "$workdir"; info "Xray 安装完成：$domain:$port（Reality，SNI $sni）"
 }
 
 xray_client_config() { # xray_client_config <域名> <端口>
-  local domain="$1" port="$2" name uri png
+  local domain="$1" port="$2" name uri png sid
+  sid="$(get_state xray_short_id)"
+  # 状态里没有 shortId 就先自愈：老装从现有 config 回读（旧模式会整组换随机值）回填状态，再读一次
+  if [[ -z "$sid" ]]; then xray_heal_config; sid="$(get_state xray_short_id)"; fi
+  if [[ -z "$sid" ]]; then
+    error "客户端配置缺关键项：shortId——已拒绝生成分享链接和二维码。"
+    error "请检查 $XRAY_CONFIG 里的 shortIds 是否完整，或重新安装 Xray 生成新的 shortId。"
+    return 1
+  fi
   name="$(node_name VLESS-Reality "$domain")"
-  uri="vless://$(get_state xray_uuid)@${domain}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(get_state xray_sni)&fp=chrome&pbk=$(get_state xray_public_key)&sid=0123456789abcdef&type=tcp#${name}"
+  uri="vless://$(get_state xray_uuid)@${domain}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(get_state xray_sni)&fp=chrome&pbk=$(get_state xray_public_key)&sid=${sid}&type=tcp#${name}"
   png="${VPS_TOOLS_CLIENTS}/xray-${domain}.png"
   printf '%s\n' "$uri" > "${VPS_TOOLS_CLIENTS}/xray-${domain}.txt"; chmod 600 "${VPS_TOOLS_CLIENTS}/xray-${domain}.txt"
   set_state xray_uri "$uri"
@@ -101,6 +175,8 @@ xray_uninstall() {
 }
 
 xray_manage_menu() {
+  # 老装进菜单先自愈：serverNames 收敛 + shortIds 去空值/旧模式换随机（幂等，有改动才备份+重启）
+  if xray_installed; then xray_heal_config; fi
   while true; do
     clear 2>/dev/null || true
     echo "== 管理 Xray =="; echo "已安装：$(xray_installed && echo 是 || echo 否)  运行：$(xray_running && echo 运行中 || echo 未运行)  端口：$(get_state xray_port)"

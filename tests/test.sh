@@ -95,6 +95,66 @@ check "老装补 quic 段且只补一次" "grep -q 'keepAlivePeriod: 10s' /tmp/v
 ) >/tmp/vps-tools-heal2.out 2>&1
 check "状态和配置都缺时拒绝生成空链接" "grep -q '已拒绝生成' /tmp/vps-tools-heal2.out && grep -q '密码' /tmp/vps-tools-heal2.out && ! ls /tmp/vps-tools-heal2/clients/hy2-*.txt >/dev/null 2>&1"
 
+# 10. Xray 配置正确性：serverNames 只留 SNI（dest 真站证书 SAN 没有用户域名）、shortId 随机生成、老装自愈
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-xray VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-xray-backup
+  rm -rf /tmp/vps-tools-xray
+  source lib/core.sh; source lib/xray.sh
+  detect_os_arch
+  xray_install example.com 20443
+  python3 -c "
+import json
+rs = json.load(open('/tmp/xray-config.json'))['inbounds'][0]['streamSettings']['realitySettings']
+print('XRAY_SN=' + ','.join(rs['serverNames']))
+print('XRAY_SID=' + ','.join(rs['shortIds']))
+"
+) >/tmp/vps-tools-xray.out 2>&1
+check "干跑 Xray 模板 serverNames 只含 SNI 不含用户域名" "grep -q '^XRAY_SN=www.microsoft.com$' /tmp/vps-tools-xray.out"
+check "干跑 Xray 模板 shortIds 是单个随机 16 位十六进制" "grep -qE '^XRAY_SID=[0-9a-f]{16}$' /tmp/vps-tools-xray.out"
+check "干跑 Xray 状态记了 shortId 且链接 sid 一致" "grep -q \"sid=$(grep '^xray_short_id=' /tmp/vps-tools-xray/state.conf | cut -d= -f2)&\" /tmp/vps-tools-xray/clients/xray-example.com.txt"
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-xrayheal VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-xrayheal-backup
+  rm -rf /tmp/vps-tools-xrayheal /tmp/vps-tools-xrayheal-backup; mkdir -p /tmp/vps-tools-xrayheal
+  source lib/core.sh; source lib/xray.sh
+  XRAY_CONFIG=/tmp/vps-tools-xrayheal/config.json
+  cat > "$XRAY_CONFIG" <<'JSON'
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [{
+    "port": 20443, "protocol": "vless",
+    "settings": { "clients": [{ "id": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision" }], "decryption": "none" },
+    "streamSettings": {
+      "network": "tcp",
+      "security": "reality",
+      "realitySettings": {
+        "show": false, "dest": "www.microsoft.com:443", "xver": 0,
+        "serverNames": ["example.com", "www.microsoft.com"],
+        "privateKey": "dummypriv", "shortIds": ["", "0123456789abcdef"]
+      }
+    }
+  }],
+  "outbounds": [
+    { "protocol": "freedom", "tag": "direct" },
+    { "protocol": "blackhole", "tag": "blocked" }
+  ]
+}
+JSON
+  set_state xray_sni www.microsoft.com
+  xray_heal_config
+  cp "$XRAY_CONFIG" /tmp/vps-tools-xrayheal/after-first.json
+  xray_heal_config
+  cmp -s "$XRAY_CONFIG" /tmp/vps-tools-xrayheal/after-first.json && echo XRAY_HEAL_IDEMPOTENT
+  python3 -c "
+import json
+rs = json.load(open('/tmp/vps-tools-xrayheal/config.json'))['inbounds'][0]['streamSettings']['realitySettings']
+print('HEAL_SN=' + ','.join(rs['serverNames']))
+print('HEAL_SID=' + ','.join(rs['shortIds']))
+"
+) >/tmp/vps-tools-xrayheal.out 2>&1
+check "自愈后 serverNames 只剩 SNI" "grep -q '^HEAL_SN=www.microsoft.com$' /tmp/vps-tools-xrayheal.out"
+check "自愈后旧模式 shortIds 整组换成随机 16 位" "grep -qE '^HEAL_SID=[0-9a-f]{16}$' /tmp/vps-tools-xrayheal.out && ! grep -q '0123456789abcdef' /tmp/vps-tools-xrayheal/config.json"
+check "自愈回填 state 与配置 shortId 一致" "grep -q \"^xray_short_id=$(grep '^HEAL_SID=' /tmp/vps-tools-xrayheal.out | cut -d= -f2)$\" /tmp/vps-tools-xrayheal/state.conf"
+check "自愈改动前有备份" "ls /tmp/vps-tools-xrayheal-backup/xray-heal/*config.json >/dev/null 2>&1"
+check "自愈幂等（第二次跑无变化）" "grep -q XRAY_HEAL_IDEMPOTENT /tmp/vps-tools-xrayheal.out"
+
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
 [[ "$FAIL" -eq 0 ]]
