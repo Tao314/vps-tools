@@ -180,6 +180,30 @@ check "干跑主菜单顶部带发布日期" "printf '0\n' | VPS_TOOLS_DRY_RUN=1
 check "菜单一项一行：旧挤行已拆" "! grep -q '更新脚本本体  2)' lib/backup.sh && ! grep -q '安装 Trojan（10443/TCP）  2)' vps-tools.sh && ! grep -q '查看状态  2) 启动' lib/trojan.sh lib/xray.sh lib/hysteria2.sh"
 check "菜单一项一行：单项独立成行" "grep -q 'echo \"1) 更新脚本本体\"' lib/backup.sh && grep -q 'echo \"5) 配置迁移检查\"' lib/backup.sh && grep -q 'echo \"13) 改伪装站\"' lib/hysteria2.sh && grep -q 'echo \"1) FQ（默认）\"' lib/bbr.sh"
 
+# 12. 脚本本体更新双路径：开发机 checkout 走 git pull，正式装机（tarball 整包、无 .git）走整包比对/替换
+( export VPS_TOOLS_DRY_RUN=0
+  rm -rf /tmp/vps-tools-pkgsame; mkdir -p /tmp/vps-tools-pkgsame/{a,b,c,d}
+  for d in a b c d; do printf '3.0.0\n2026-12-07\n' > /tmp/vps-tools-pkgsame/$d/VERSION; echo same-entry > /tmp/vps-tools-pkgsame/$d/vps-tools.sh; done
+  printf '3.1.0\n2026-12-08\n' > /tmp/vps-tools-pkgsame/c/VERSION
+  echo other-entry > /tmp/vps-tools-pkgsame/d/vps-tools.sh
+  source lib/core.sh; source lib/backup.sh
+  pkg_same /tmp/vps-tools-pkgsame/a /tmp/vps-tools-pkgsame/b && echo PKGSAME_OK || echo PKGSAME_BAD
+  pkg_same /tmp/vps-tools-pkgsame/a /tmp/vps-tools-pkgsame/c && echo PKGVER_BAD || echo PKGVER_OK
+  pkg_same /tmp/vps-tools-pkgsame/a /tmp/vps-tools-pkgsame/d && echo PKGENTRY_BAD || echo PKGENTRY_OK
+) >/tmp/vps-tools-pkgsame.out 2>&1
+check "pkg_same：VERSION 与入口都相同算无更新" "grep -q PKGSAME_OK /tmp/vps-tools-pkgsame.out"
+check "pkg_same：VERSION 不同算有更新" "grep -q PKGVER_OK /tmp/vps-tools-pkgsame.out"
+check "pkg_same：入口脚本不同算有更新" "grep -q PKGENTRY_OK /tmp/vps-tools-pkgsame.out"
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-test VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-test-backup VPS_TOOLS_SRC_DIR=/tmp/vps-tools-fakepkg
+  rm -rf /tmp/vps-tools-fakepkg; mkdir -p /tmp/vps-tools-fakepkg/lib
+  printf '3.0.0\n2026-12-07\n' > /tmp/vps-tools-fakepkg/VERSION
+  echo fake-entry > /tmp/vps-tools-fakepkg/vps-tools.sh
+  source lib/core.sh; source lib/backup.sh
+  upgrade_script
+) >/tmp/vps-tools-upgrade.out 2>&1
+check "干跑更新脚本本体（非 git 装机）走整包口径" "grep -q '整包更新' /tmp/vps-tools-upgrade.out && grep -q 'main.tar.gz' /tmp/vps-tools-upgrade.out"
+check "干跑更新脚本本体（非 git 装机）不再出现 git pull" "! grep -q 'git pull' /tmp/vps-tools-upgrade.out"
+
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
 [[ "$FAIL" -eq 0 ]]

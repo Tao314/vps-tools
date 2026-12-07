@@ -95,15 +95,63 @@ settings_menu() {
 }
 
 # 升级：脚本本体和协议核心分开，更新前备份，失败回滚，配置迁移先备份后校验
+pkg_same() { # pkg_same <新包目录> <已装目录> -> 0=相同：VERSION 与 vps-tools.sh 都相同才算无更新（与一键自举同一套比对口径）
+  local new="$1" cur="$2"
+  [[ -f "$new/VERSION" && -f "$cur/VERSION" ]] || return 1
+  cmp -s "$new/VERSION" "$cur/VERSION" || return 1
+  [[ -f "$new/vps-tools.sh" && -f "$cur/vps-tools.sh" ]] || return 1
+  cmp -s "$new/vps-tools.sh" "$cur/vps-tools.sh"
+}
+script_pkg_dir() { # 当前运行脚本的整包目录：优先显式指定，其次入口已算好的 SCRIPT_DIR，最后按本文件位置推（lib/ 的上一级）
+  if [[ -n "${VPS_TOOLS_SRC_DIR:-}" ]]; then echo "$VPS_TOOLS_SRC_DIR"; return 0; fi
+  if [[ -n "${SCRIPT_DIR:-}" && -f "${SCRIPT_DIR}/lib/core.sh" ]]; then echo "$SCRIPT_DIR"; return 0; fi
+  (cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)
+}
 upgrade_script() {
   step "更新 vps-tools 脚本本体"
-  local repo_dir="${VPS_TOOLS_REPO_DIR:-$HOME/workspace/vps-tools}"
   warn "更新前先备份脚本和配置。"
   do_backup "pre-upgrade-script" >/dev/null
-  if [[ "$DRY_RUN" = "1" ]]; then info "[干跑] git pull $repo_dir"; return 0; fi
-  (cd "$repo_dir" && git pull --ff-only) || { error "更新失败，已保留备份，请用备份恢复。"; return 1; }
-  bash -n "$repo_dir/vps-tools.sh" || { error "新脚本语法校验失败，请回滚。"; return 1; }
-  info "脚本本体更新完成。"
+  local pkg_dir; pkg_dir="$(script_pkg_dir)"
+  # 开发机 checkout（目录里有 .git）走 git pull；正式装机是 tarball 整包、没有 git，走整包比对/替换（与一键自举同一套口径）
+  if [[ -d "$pkg_dir/.git" ]]; then
+    if [[ "$DRY_RUN" = "1" ]]; then info "[干跑] git pull --ff-only（开发机 checkout：$pkg_dir）"; return 0; fi
+    (cd "$pkg_dir" && git pull --ff-only) || { error "更新失败，已保留备份，请用备份恢复。"; return 1; }
+    bash -n "$pkg_dir/vps-tools.sh" || { error "新脚本语法校验失败，请回滚。"; return 1; }
+    info "脚本本体更新完成。"
+    return 0
+  fi
+  local url="${VPS_TOOLS_TARBALL_URL:-https://github.com/Tao314/vps-tools/archive/refs/heads/main.tar.gz}"
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 整包更新：下载 $url，解压后与已装整包 $pkg_dir 比较（VERSION + vps-tools.sh），不同才替换（旧整包改名备份 .bak-<日期时间>），新入口 bash -n 校验失败自动恢复备份。"
+    return 0
+  fi
+  command -v curl >/dev/null 2>&1 || { error "缺少 curl，无法下载更新。"; return 1; }
+  command -v tar >/dev/null 2>&1 || { error "缺少 tar，无法解压更新。"; return 1; }
+  local tmpdir pkg_new bak
+  tmpdir="$(mktemp -d)"; pkg_new="$tmpdir/pkg"
+  if ! { curl -fsSL "$url" -o "$tmpdir/vps-tools.tar.gz" 2>/dev/null \
+     && mkdir -p "$pkg_new" \
+     && tar -xzf "$tmpdir/vps-tools.tar.gz" --strip-components=1 -C "$pkg_new" 2>/dev/null \
+     && [[ -f "$pkg_new/lib/core.sh" && -f "$pkg_new/vps-tools.sh" ]]; }; then
+    error "下载或解压最新版整包失败，已保留现状（备份已做），未做任何替换：$url"
+    rm -rf "$tmpdir"; return 1
+  fi
+  if pkg_same "$pkg_new" "$pkg_dir"; then
+    info "脚本本体已是最新版（v${VPS_TOOLS_VERSION} · ${VPS_TOOLS_RELEASE_DATE}）。"
+    rm -rf "$tmpdir"; return 0
+  fi
+  bak="${pkg_dir}.bak-$(date +%Y%m%d-%H%M%S)"
+  if [[ -d "$pkg_dir" ]]; then
+    mv "$pkg_dir" "$bak" || { error "旧整包改名备份失败，未做替换。"; rm -rf "$tmpdir"; return 1; }
+  fi
+  mkdir -p "$pkg_dir"
+  if ! cp -a "$pkg_new/." "$pkg_dir/" || ! bash -n "$pkg_dir/vps-tools.sh"; then
+    error "新整包写入或语法校验失败，已自动恢复备份 $bak，请退出脚本重新打开。"
+    rm -rf "$pkg_dir"; if [[ -d "$bak" ]]; then mv "$bak" "$pkg_dir"; fi
+    rm -rf "$tmpdir"; return 1
+  fi
+  rm -rf "$tmpdir"
+  info "脚本本体更新完成，请退出脚本重新打开（或重跑一键命令）生效。"
 }
 upgrade_core() { # upgrade_core <trojan|xray|hy2>
   step "更新协议核心：$1（与脚本本体分开）"
