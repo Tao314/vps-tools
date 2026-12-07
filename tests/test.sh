@@ -57,6 +57,44 @@ check "干跑 URI 同时带 mport 和 obfs" "grep -q 'mport=30000-39999' /tmp/vp
 check "干跑改伪装站输出含目标地址" "grep -q 'https://example.org' /tmp/vps-tools-hy2feat.out"
 check "干跑改伪装站状态已记录" "grep -q '^hy2_masquerade_url=https://example.org' /tmp/vps-tools-test/state.conf"
 
+# 9. 真机三坑修复：自举永远跑旧版 / 老装 config 缺 quic 段 / 状态丢失生成空链接
+check "自举带版本比较和旧包备份" "grep -q '比较版本' vps-tools.sh && grep -q 'cmp -s' vps-tools.sh && grep -q 'bak-' vps-tools.sh"
+check "自举下载失败回退本机旧包" "grep -q '改用本机已存整包' vps-tools.sh"
+check "干跑自举输出含下载/比较" "VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_SRC_DIR=/tmp/vps-tools-nosuch-src bash <(cat vps-tools.sh) --version >/tmp/vps-tools-boot.out 2>&1; grep -q '下载' /tmp/vps-tools-boot.out && grep -q '比较' /tmp/vps-tools-boot.out"
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-heal
+  rm -rf /tmp/vps-tools-heal; mkdir -p /tmp/vps-tools-heal/certs
+  source lib/core.sh; source lib/hysteria2.sh
+  HY2_CONFIG=/tmp/vps-tools-heal/config.yaml
+  cat > "$HY2_CONFIG" <<'YAML'
+listen: :30443
+tls:
+  cert: /tmp/vps-tools-heal/certs/example.com.crt
+  key: /tmp/vps-tools-heal/certs/example.com.key
+auth:
+  type: password
+  password: 'healpass123'
+masquerade:
+  type: proxy
+YAML
+  hy2_heal_state
+  hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(get_state hy2_port)"
+  hy2_ensure_quic
+  hy2_ensure_quic
+) >/tmp/vps-tools-heal.out 2>&1
+check "自愈回填端口" "grep -q '^hy2_port=30443' /tmp/vps-tools-heal/state.conf"
+check "自愈回填密码（去引号）" "grep -q '^hy2_password=healpass123' /tmp/vps-tools-heal/state.conf"
+check "自愈回填域名（证书文件名）" "grep -q '^hy2_domain=example.com' /tmp/vps-tools-heal/state.conf"
+check "自愈后 URI 无空段" "grep -q 'hysteria2://healpass123@example.com:30443/?sni=example.com' /tmp/vps-tools-heal/clients/hy2-example.com.txt"
+check "老装补 quic 段且只补一次" "grep -q 'keepAlivePeriod: 10s' /tmp/vps-tools-heal/config.yaml && [ \"$(grep -c '^quic:' /tmp/vps-tools-heal/config.yaml)\" = '1' ] && grep -q '^listen: :30443' /tmp/vps-tools-heal/config.yaml"
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-heal2
+  rm -rf /tmp/vps-tools-heal2; mkdir -p /tmp/vps-tools-heal2
+  source lib/core.sh; source lib/hysteria2.sh
+  HY2_CONFIG=/tmp/vps-tools-heal2/config.yaml
+  printf 'listen: :30443\n' > "$HY2_CONFIG"
+  hy2_client_config "" "" ""
+) >/tmp/vps-tools-heal2.out 2>&1
+check "状态和配置都缺时拒绝生成空链接" "grep -q '已拒绝生成' /tmp/vps-tools-heal2.out && grep -q '密码' /tmp/vps-tools-heal2.out && ! ls /tmp/vps-tools-heal2/clients/hy2-*.txt >/dev/null 2>&1"
+
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -11,16 +11,49 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo /de
 if [[ ! -f "$SCRIPT_DIR/lib/core.sh" ]]; then
   SRC_DIR="${VPS_TOOLS_SRC_DIR:-/usr/local/share/vps-tools}"
   TARBALL_URL="${VPS_TOOLS_TARBALL_URL:-https://github.com/Tao314/vps-tools/archive/refs/heads/main.tar.gz}"
-  if [[ ! -f "$SRC_DIR/lib/core.sh" ]]; then
-    echo "一键运行：本机没有 lib/，先下载 v3.0.0 整包到 $SRC_DIR …"
-    command -v curl >/dev/null 2>&1 || { echo "缺少 curl，请先装 curl。"; exit 1; }
-    command -v tar >/dev/null 2>&1 || { echo "缺少 tar，请先装 tar。"; exit 1; }
-    tmpdir="$(mktemp -d)"
-    curl -fsSL "$TARBALL_URL" -o "$tmpdir/vps-tools.tar.gz" || { echo "下载失败：$TARBALL_URL"; rm -rf "$tmpdir"; exit 1; }
-    mkdir -p "$SRC_DIR"
-    tar -xzf "$tmpdir/vps-tools.tar.gz" --strip-components=1 -C "$SRC_DIR" || { echo "解压失败。"; rm -rf "$tmpdir"; exit 1; }
-    rm -rf "$tmpdir"
+  # 自举必须每次都下载新整包比对，不能本机有旧包就直接跑旧包（旧逻辑会让一键命令永远跑旧版、新功能拉不到）。
+  # 比较办法：先比 VERSION 文件，再比 vps-tools.sh 内容（同版本内修 bug 不升版本号，靠后者兜底），任一不同就算有更新。
+  # 不同才替换：旧整包改名备份到 ${SRC_DIR}.bak-<日期>；状态在 /opt/vps-tools，不在这个目录里，替换不影响状态。
+  if [[ "${VPS_TOOLS_DRY_RUN:-0}" = "1" ]]; then
+    echo "[干跑] 一键自举：下载 $TARBALL_URL，解压后与 $SRC_DIR 的已存整包比较版本（VERSION + vps-tools.sh 内容），不同才替换（旧整包改名备份）；下载失败回退用本机已存整包并提示在用旧版。"
+    if [[ -f "$SRC_DIR/vps-tools.sh" ]]; then exec bash "$SRC_DIR/vps-tools.sh" "$@"; fi
+    echo "[干跑] 本机没有已存整包，干跑到此为止。"
+    exit 0
   fi
+  command -v curl >/dev/null 2>&1 || { echo "缺少 curl，请先装 curl。"; exit 1; }
+  command -v tar >/dev/null 2>&1 || { echo "缺少 tar，请先装 tar。"; exit 1; }
+  tmpdir="$(mktemp -d)"
+  pkg_new=""
+  if curl -fsSL "$TARBALL_URL" -o "$tmpdir/vps-tools.tar.gz" 2>/dev/null \
+     && mkdir -p "$tmpdir/pkg" \
+     && tar -xzf "$tmpdir/vps-tools.tar.gz" --strip-components=1 -C "$tmpdir/pkg" 2>/dev/null \
+     && [[ -f "$tmpdir/pkg/lib/core.sh" ]]; then
+    pkg_new="$tmpdir/pkg"
+  else
+    echo "[注意] 下载最新版整包失败，改用本机已存整包继续（可能是旧版，新功能不一定有）。"
+  fi
+  if [[ -n "$pkg_new" ]]; then
+    same=0
+    if [[ -f "$SRC_DIR/lib/core.sh" ]]; then
+      same=1
+      if [[ -f "$pkg_new/VERSION" && -f "$SRC_DIR/VERSION" ]]; then
+        cmp -s "$pkg_new/VERSION" "$SRC_DIR/VERSION" || same=0
+      fi
+      cmp -s "$pkg_new/vps-tools.sh" "$SRC_DIR/vps-tools.sh" || same=0
+    fi
+    if [[ "$same" = "1" ]]; then
+      echo "一键运行：本机整包已是最新版，直接使用 $SRC_DIR。"
+    else
+      echo "一键运行：整包有更新，替换 $SRC_DIR（旧整包改名备份）。"
+      if [[ -d "$SRC_DIR" ]]; then mv "$SRC_DIR" "${SRC_DIR}.bak-$(date +%Y%m%d-%H%M%S)"; fi
+      mkdir -p "$SRC_DIR"
+      cp -a "$pkg_new/." "$SRC_DIR/"
+    fi
+  elif [[ ! -f "$SRC_DIR/lib/core.sh" ]]; then
+    echo "下载失败且本机没有已存整包，无法继续：$TARBALL_URL"
+    rm -rf "$tmpdir"; exit 1
+  fi
+  rm -rf "$tmpdir"
   exec bash "$SRC_DIR/vps-tools.sh" "$@"
 fi
 # shellcheck source=/dev/null

@@ -19,6 +19,60 @@ HY2_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || ech
 hy2_installed() { [[ -x "$HY2_BIN" && -f "$HY2_CONFIG" ]]; }
 hy2_running() { systemctl is-active --quiet "$HY2_SERVICE" 2>/dev/null; }
 
+# --- 老装补 QUIC 保活段：新装模板里有，老装的 config 没有，进管理菜单时自动补（只补段，不重启）---
+hy2_ensure_quic() { # 已有顶层 quic 段就什么都不做；没有就备份 -> 追加标准段（与安装模板完全一致）-> 校验 -> 原子写
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 检查 $HY2_CONFIG 有没有 quic 保活段，没有就备份后追加（maxIdleTimeout: 60s、keepAlivePeriod: 10s），不重启"
+    return 0
+  fi
+  [[ -f "$HY2_CONFIG" ]] || return 0
+  grep -q '^quic:' "$HY2_CONFIG" && return 0
+  local bak tmp
+  bak="$(backup_file "$HY2_CONFIG" "hy2-quic")"; [[ -n "$bak" ]] && info "补 QUIC 保活段前已备份原配置：$bak"
+  tmp="$(mktemp)"
+  cat "$HY2_CONFIG" > "$tmp"
+  { echo; cat <<'EOF'
+quic:
+  initStreamReceiveWindow: 8388608
+  maxStreamReceiveWindow: 8388608
+  initConnReceiveWindow: 20971520
+  maxConnReceiveWindow: 20971520
+  maxIdleTimeout: 60s
+  keepAlivePeriod: 10s
+EOF
+  } >> "$tmp"
+  if validate_yaml "$tmp"; then
+    atomic_write "$HY2_CONFIG" "$tmp"
+    info "已自动补上 QUIC 保活段（maxIdleTimeout: 60s、keepAlivePeriod: 10s），重启 Hysteria2 后生效：可用菜单 4) 重启，或等下次因其他操作重启时一并生效。"
+  else
+    error "补 QUIC 保活段后的配置校验没过，原配置没动。"
+  fi
+  rm -f "$tmp"
+}
+
+# --- 状态自愈：老装/状态丢失时从 config 回读真实值，只填状态里的空缺，已有值不覆盖 ---
+hy2_heal_state() {
+  [[ -f "$HY2_CONFIG" ]] || return 0
+  local port pw cert domain
+  if [[ -z "$(get_state hy2_port)" ]]; then
+    port="$(grep -E '^[[:space:]]*listen:' "$HY2_CONFIG" 2>/dev/null | head -1 | grep -oE '[0-9]+[[:space:]]*$' | tr -d ' ' || true)"
+    if [[ -n "$port" ]]; then set_state hy2_port "$port"; info "状态里的 Hy2 端口是空的，已从配置回读：$port"; fi
+  fi
+  if [[ -z "$(get_state hy2_password)" ]]; then
+    pw="$(sed -n '/^auth:/,/^[A-Za-z]/p' "$HY2_CONFIG" 2>/dev/null | grep -E '^[[:space:]]*password:' | head -1 | sed -E 's/^[[:space:]]*password:[[:space:]]*//; s/[[:space:]]+$//' | tr -d "\"'" || true)"
+    if [[ -n "$pw" ]]; then set_state hy2_password "$pw"; info "状态里的 Hy2 密码是空的，已从配置回读并保存。"; fi
+  fi
+  if [[ -z "$(get_state hy2_domain)" ]]; then
+    cert="$(grep -E '^[[:space:]]*cert:' "$HY2_CONFIG" 2>/dev/null | head -1 | sed -E 's/^[[:space:]]*cert:[[:space:]]*//; s/[[:space:]]+$//' | tr -d "\"'" || true)"
+    # 证书路径形如 /opt/vps-tools/certs/<域名>.crt，文件名去掉 .crt 就是域名
+    if [[ "$cert" = *.crt ]]; then
+      domain="$(basename "$cert" .crt)"
+      if [[ -n "$domain" ]]; then set_state hy2_domain "$domain"; info "状态里的 Hy2 域名是空的，已从证书路径回读：$domain"; fi
+    fi
+  fi
+  return 0
+}
+
 hy2_install() { # hy2_install <域名> <密码> <端口>
   local domain="$1" password="$2" port="${3:-$HY2_DEFAULT_PORT}"
   step "安装 Hysteria2 v${HY2_VERSION}"
@@ -76,7 +130,21 @@ EOF
 }
 
 hy2_client_config() { # hy2_client_config <域名> <密码> <端口>
-  local domain="$1" password="$2" port="$3" name uri png hop obfspw
+  local domain="${1:-}" password="${2:-}" port="${3:-}" name uri png hop obfspw missing=""
+  # 先自愈状态：老装/状态丢失时从 config 回读，参数传空就用回读到的值兜底
+  hy2_heal_state
+  [[ -n "$domain" ]] || domain="$(get_state hy2_domain)"
+  [[ -n "$password" ]] || password="$(get_state hy2_password)"
+  [[ -n "$port" ]] || port="$(get_state hy2_port)"
+  # 域名/密码/端口缺任何一项都拒绝生成：空链接拼出来是 hysteria2://@:/?sni=&… 的废链接，二维码扫了也连不上
+  [[ -n "$domain" ]] || missing="${missing}域名 "
+  [[ -n "$password" ]] || missing="${missing}密码 "
+  [[ -n "$port" ]] || missing="${missing}端口 "
+  if [[ -n "$missing" ]]; then
+    error "客户端配置缺关键项：${missing}——已拒绝生成分享链接和二维码。"
+    error "请先用管理菜单 5) 改密码 / 6) 改域名 / 7) 改端口 补齐，或检查 $HY2_CONFIG 是否完整。"
+    return 1
+  fi
   name="$(node_name Hysteria2 "$domain")"
   uri="hysteria2://${password}@${domain}:${port}/?sni=${domain}&insecure=0"
   # 端口跳跃开启时带上 mport，客户端才会按范围跳端口
@@ -206,7 +274,7 @@ hy2_hop_toggle() { # 管理菜单项：开/关端口跳跃，完后重出客户�
     echo "端口跳跃当前：已开启，范围 $(get_state hy2_hop_range)"
     if confirm "要关闭端口跳跃吗？"; then
       hy2_hop_disable
-      hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)"
+      hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)" || true
     fi
     return 0
   fi
@@ -215,7 +283,7 @@ hy2_hop_toggle() { # 管理菜单项：开/关端口跳跃，完后重出客户�
   range="${range:-$HY2_HOP_DEFAULT_RANGE}"
   hy2_hop_range_valid "$range" || { error "范围格式不对：应为 起始-结束（如 30000-39999），数字在 1-65535 内且起始小于结束。"; return 0; }
   hy2_hop_enable "$range"
-  hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)"
+  hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)" || true
   return 0
 }
 
@@ -276,13 +344,13 @@ hy2_obfs_toggle() { # 管理菜单项：开/关混淆，完后重出客户端配
   if [[ "$(get_state hy2_obfs_enabled)" = "1" ]]; then
     echo "混淆当前：已开启（Salamander）"
     if confirm "要关闭混淆吗？"; then
-      hy2_obfs_disable && hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)"
+      hy2_obfs_disable && hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)" || true
     fi
     return 0
   fi
   echo "混淆当前：未开启。开启后服务端 config 加 obfs 段并重启，客户端配置会带 obfs 参数。"
   if confirm "要开启混淆吗？"; then
-    hy2_obfs_enable && hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)"
+    hy2_obfs_enable && hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)" || true
   fi
   return 0
 }
@@ -342,7 +410,10 @@ hy2_uninstall() {
 }
 
 hy2_manage_menu() {
+  # 老装进菜单先补两样：config 缺的 QUIC 保活段（只补不重启）、状态里丢的域名/密码/端口（从 config 回读）
+  if hy2_installed; then hy2_ensure_quic; fi
   while true; do
+    hy2_heal_state
     clear 2>/dev/null || true
     echo "== 管理 Hysteria2 =="; echo "已安装：$(hy2_installed && echo 是 || echo 否)  运行：$(hy2_running && echo 运行中 || echo 未运行)  端口：$(get_state hy2_port)  端口跳跃：$([[ "$(get_state hy2_hop_enabled)" = "1" ]] && echo "开($(get_state hy2_hop_range))" || echo 关)  混淆：$([[ "$(get_state hy2_obfs_enabled)" = "1" ]] && echo 开 || echo 关)"
     echo "1) 查看状态  2) 启动  3) 停止  4) 重启  5) 改密码  6) 改域名  7) 改端口  8) 客户端配置（URI/二维码）  9) 检查修复  10) 卸载  11) 端口跳跃开关  12) 混淆开关  13) 改伪装站  0) 返回"
@@ -350,10 +421,10 @@ hy2_manage_menu() {
     case "$c" in
       1) systemctl status "$HY2_SERVICE" --no-pager 2>/dev/null || echo "未安装或无 systemd 状态。"; echo "端口：$(port_status_line "$(get_state hy2_port)" udp) / $(firewall_check "$(get_state hy2_port)")"; pause;;
       2) systemctl start "$HY2_SERVICE";; 3) systemctl stop "$HY2_SERVICE";; 4) systemctl restart "$HY2_SERVICE";;
-      5) pw="$(password_prompt Hysteria2)"; set_state hy2_password "$pw"; hy2_client_config "$(get_state domain)" "$pw" "$(get_state hy2_port)"; pause;;
+      5) pw="$(password_prompt Hysteria2)"; set_state hy2_password "$pw"; hy2_client_config "$(get_state domain)" "$pw" "$(get_state hy2_port)" || true; pause;;
       6) read -rp "新域名： " d; set_state domain "$d"; regenerate_all_clients; pause;;
       7) read -rp "新端口： " p; valid_port "$p" && set_state hy2_port "$p" && info "端口已改，请重启 Hysteria2 生效。" || error "端口无效。"; pause;;
-      8) hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(get_state hy2_port)"; pause;;
+      8) hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(get_state hy2_port)" || true; pause;;
       9) hy2_installed && validate_yaml "$HY2_CONFIG" && info "配置校验通过。" || error "配置或安装有问题，见诊断菜单。"; pause;;
       10) hy2_uninstall; pause;;
       11) hy2_hop_toggle; pause;;
