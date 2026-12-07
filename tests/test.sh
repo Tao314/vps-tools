@@ -112,6 +112,17 @@ print('XRAY_SID=' + ','.join(rs['shortIds']))
 check "干跑 Xray 模板 serverNames 只含 SNI 不含用户域名" "grep -q '^XRAY_SN=www.microsoft.com$' /tmp/vps-tools-xray.out"
 check "干跑 Xray 模板 shortIds 是单个随机 16 位十六进制" "grep -qE '^XRAY_SID=[0-9a-f]{16}$' /tmp/vps-tools-xray.out"
 check "干跑 Xray 状态记了 shortId 且链接 sid 一致" "grep -q \"sid=$(grep '^xray_short_id=' /tmp/vps-tools-xray/state.conf | cut -d= -f2)&\" /tmp/vps-tools-xray/clients/xray-example.com.txt"
+# Xray 官方资产名和全局 ARCH_LABEL 不是一套（x86_64 是 64 不是 amd64），拼错名会 404
+( source lib/core.sh; source lib/xray.sh
+  ARCH=x86_64; echo "ZIP_X86=$(xray_zip_name)"
+  ARCH=aarch64; echo "ZIP_ARM=$(xray_zip_name)"
+  ARCH=riscv64; if xray_zip_name >/dev/null 2>&1; then echo "ZIP_UNSUPPORTED=ok"; else echo "ZIP_UNSUPPORTED=rejected"; fi
+) >/tmp/vps-tools-xrayarch.out 2>&1
+check "Xray x86_64 资产名是 Xray-linux-64.zip" "grep -q '^ZIP_X86=Xray-linux-64.zip$' /tmp/vps-tools-xrayarch.out"
+check "Xray arm64 资产名是 Xray-linux-arm64-v8a.zip" "grep -q '^ZIP_ARM=Xray-linux-arm64-v8a.zip$' /tmp/vps-tools-xrayarch.out"
+check "Xray 不支持的架构拒绝拼名" "grep -q '^ZIP_UNSUPPORTED=rejected$' /tmp/vps-tools-xrayarch.out"
+case "$(uname -m)" in x86_64) EXPZIP="Xray-linux-64.zip";; aarch64|arm64) EXPZIP="Xray-linux-arm64-v8a.zip";; *) EXPZIP="";; esac
+[[ -z "$EXPZIP" ]] || check "干跑 Xray 下载 URL 用官方资产名" "grep -q '$EXPZIP' /tmp/vps-tools-xray.out"
 ( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-xrayheal VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-xrayheal-backup
   rm -rf /tmp/vps-tools-xrayheal /tmp/vps-tools-xrayheal-backup; mkdir -p /tmp/vps-tools-xrayheal
   source lib/core.sh; source lib/xray.sh

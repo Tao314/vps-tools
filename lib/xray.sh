@@ -15,6 +15,18 @@ XRAY_DEFAULT_SNI="www.microsoft.com"
 xray_installed() { [[ -x "$XRAY_BIN" && -f "$XRAY_CONFIG" ]]; }
 xray_running() { systemctl is-active --quiet xray.service 2>/dev/null; }
 
+xray_arch_label() { # Xray 官方资产的架构名和全局 ARCH_LABEL 不是一套：x86_64 -> 64，arm64 -> arm64-v8a；其他架构官方无包，返回 1
+  case "${ARCH:-$(uname -m)}" in
+    x86_64) echo "64" ;;
+    aarch64|arm64) echo "arm64-v8a" ;;
+    *) return 1 ;;
+  esac
+}
+
+xray_zip_name() { # 本机架构对应的 Xray 官方 zip 名；不支持的架构返回 1，绝不拼错名去下载
+  local a; a="$(xray_arch_label)" || return 1; echo "Xray-linux-${a}.zip"
+}
+
 xray_gen_short_id() { # 16 位十六进制随机 shortId（REALITY 的 shortId 上限就是 8 字节）
   if command -v openssl >/dev/null 2>&1; then openssl rand -hex 8; else od -An -tx1 -N8 /dev/urandom | tr -d ' \n'; fi
 }
@@ -139,7 +151,7 @@ xray_install() { # xray_install <域名> <端口>
   step "安装 Xray v${XRAY_VERSION}（VLESS + Reality + Vision）"
   if port_listening "$port" tcp; then error "端口 $port 已被占用，不自动改、不杀进程。"; return 1; fi
   uuid="$(cat /proc/sys/kernel/random/uuid)"
-  local zip="Xray-linux-${ARCH_LABEL}.zip"
+  local zip; zip="$(xray_zip_name)" || { error "不支持该架构（${ARCH:-$(uname -m)}），Xray 官方没有对应的预编译包，已中止安装。"; return 1; }
   local url="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/${zip}"
   local workdir; workdir="$(mktemp -d /tmp/xray-install.XXXXXX)"
   download_verify "$url" "-" "$workdir/$zip" || { rm -rf "$workdir"; return 1; }
