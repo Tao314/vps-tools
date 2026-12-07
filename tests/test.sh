@@ -307,6 +307,57 @@ check "pkg_same：多出一个文件也算有更新" "grep -q PKGEXTRA_OK /tmp/v
 check "干跑更新脚本本体（非 git 装机）走整包口径" "grep -q '整包更新' /tmp/vps-tools-upgrade.out && grep -q 'main.tar.gz' /tmp/vps-tools-upgrade.out"
 check "干跑更新脚本本体（非 git 装机）不再出现 git pull" "! grep -q 'git pull' /tmp/vps-tools-upgrade.out"
 
+# 13. 域名校验兼容 1:1 NAT 云主机：解析命中任一网卡 IP 或公网 IP 即通过（桩 getent/hostname/curl，不真联网）
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-domain VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-domain-backup VPS_TOOLS_LOG=/tmp/vps-tools-domain.log
+  rm -rf /tmp/vps-tools-domain /tmp/vps-tools-domain-backup; mkdir -p /tmp/vps-tools-domain
+  source lib/core.sh
+  STUB_NIC="10.0.0.173"; STUB_RESOLVED="64.181.255.182"
+  getent() { local ip; for ip in $STUB_RESOLVED; do printf '%s STREAM stub\n' "$ip"; done; }
+  hostname() { [[ "${1:-}" = "-I" ]] && echo "$STUB_NIC"; }
+  curl() { return 1; }
+  set_state public_ip 64.181.255.182
+  domain_resolves_to_local example.com >/dev/null 2>&1 && echo DOMAIN_PUB_OK || echo DOMAIN_PUB_BAD
+  STUB_RESOLVED="10.0.0.173"
+  domain_resolves_to_local example.com >/dev/null 2>&1 && echo DOMAIN_NIC_OK || echo DOMAIN_NIC_BAD
+  STUB_RESOLVED="198.51.100.7"
+  domain_resolves_to_local example.com && echo DOMAIN_BAD_BAD || echo DOMAIN_BAD_OK
+  ip_in_list "2001:db8::1" "10.0.0.173
+2001:db8::1" && echo IPINLIST_OK || echo IPINLIST_BAD
+  ip_in_list "192.0.2.1" "10.0.0.173" && echo IPINLIST_BAD2 || echo IPINLIST_OK2
+) >/tmp/vps-tools-domain.out 2>&1
+check "域名校验：解析到公网 IP（不在网卡集合）也通过" "grep -q DOMAIN_PUB_OK /tmp/vps-tools-domain.out"
+check "域名校验：解析到网卡 IP 通过" "grep -q DOMAIN_NIC_OK /tmp/vps-tools-domain.out"
+check "域名校验：解析到无关 IP 拒绝" "grep -q DOMAIN_BAD_OK /tmp/vps-tools-domain.out"
+check "域名校验：拒绝文案含解析/网卡/公网三方 IP" "grep '既不在本机网卡 IP' /tmp/vps-tools-domain.out | grep -q '198.51.100.7' && grep '既不在本机网卡 IP' /tmp/vps-tools-domain.out | grep -q '10.0.0.173' && grep '既不在本机网卡 IP' /tmp/vps-tools-domain.out | grep -q '64.181.255.182'"
+check "ip_in_list：IPv6 精确命中" "grep -q IPINLIST_OK /tmp/vps-tools-domain.out"
+check "ip_in_list：不在列表返回非 0" "grep -q IPINLIST_OK2 /tmp/vps-tools-domain.out"
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-domain2 VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-domain2-backup VPS_TOOLS_LOG=/tmp/vps-tools-domain2.log
+  rm -rf /tmp/vps-tools-domain2 /tmp/vps-tools-domain2-backup; mkdir -p /tmp/vps-tools-domain2
+  source lib/core.sh
+  STUB_NIC="10.0.0.173"; STUB_RESOLVED="10.0.0.173"
+  getent() { local ip; for ip in $STUB_RESOLVED; do printf '%s STREAM stub\n' "$ip"; done; }
+  hostname() { [[ "${1:-}" = "-I" ]] && echo "$STUB_NIC"; }
+  curl() { return 1; }
+  if public_ip >/dev/null 2>&1; then echo PUBIP_BAD; else echo PUBIP_FAIL_OK; fi
+  grep -q '^public_ip=' /tmp/vps-tools-domain2/state.conf 2>/dev/null && echo PUBIP_NOCACHE_BAD || echo PUBIP_NOCACHE_OK
+  domain_resolves_to_local example.com >/dev/null 2>&1 && echo DOMAIN_FALLBACK_OK || echo DOMAIN_FALLBACK_BAD
+  STUB_RESOLVED="198.51.100.7"
+  domain_resolves_to_local example.com && echo DOMAIN_NOPUB_BAD || echo DOMAIN_NOPUB_OK
+) >/tmp/vps-tools-domain2.out 2>&1
+check "public_ip：元数据与回显全部失败返回非 0 不崩溃" "grep -q PUBIP_FAIL_OK /tmp/vps-tools-domain2.out"
+check "public_ip：获取失败不写缓存" "grep -q PUBIP_NOCACHE_OK /tmp/vps-tools-domain2.out"
+check "域名校验：无公网 IP 时回退只比网卡（命中仍通过）" "grep -q DOMAIN_FALLBACK_OK /tmp/vps-tools-domain2.out"
+check "域名校验：无公网 IP 且解析无关时拒绝并提示未获取到" "grep -q DOMAIN_NOPUB_OK /tmp/vps-tools-domain2.out && grep -q '未获取到' /tmp/vps-tools-domain2.out"
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-domain3 VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-domain3-backup VPS_TOOLS_LOG=/tmp/vps-tools-domain3.log
+  rm -rf /tmp/vps-tools-domain3 /tmp/vps-tools-domain3-backup; mkdir -p /tmp/vps-tools-domain3
+  source lib/core.sh
+  curl() { echo "203.0.113.9"; }
+  p="$(public_ip || true)"; [[ "$p" = "203.0.113.9" ]] && echo PUBIP_FETCH_OK || echo PUBIP_FETCH_BAD
+  grep -q '^public_ip=203.0.113.9' /tmp/vps-tools-domain3/state.conf && echo PUBIP_CACHE_OK || echo PUBIP_CACHE_BAD
+) >/tmp/vps-tools-domain3.out 2>&1
+check "public_ip：回显成功返回该 IP" "grep -q PUBIP_FETCH_OK /tmp/vps-tools-domain3.out"
+check "public_ip：成功后缓存进 state" "grep -q PUBIP_CACHE_OK /tmp/vps-tools-domain3.out"
+
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
 [[ "$FAIL" -eq 0 ]]

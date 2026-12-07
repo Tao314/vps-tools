@@ -116,13 +116,72 @@ security_group_hint() {
 
 # --- 域名 ---
 local_ip() { hostname -I 2>/dev/null | awk '{print $1}'; }
-domain_resolves_to_local() { # domain_resolves_to_local <域名>：A/AAAA 须含本机 IP
-  local domain="$1" ip resolved
-  ip="$(local_ip)"; [[ -n "$ip" ]] || { warn "取不到本机 IP，无法校验。"; return 2; }
-  resolved="$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u)"
+local_ips() { hostname -I 2>/dev/null | tr -s ' ' '\n' | grep -v '^$' | sort -u; }
+ip_in_list() { # ip_in_list <IP> <换行分隔的 IP 列表> -> 0=在列表里（逐行精确匹配，IPv4/IPv6 通用）
+  [[ -n "$1" ]] && printf '%s\n' "$2" | grep -qxF "$1"
+}
+valid_ipv4() { # valid_ipv4 <字符串> -> 0=合法 IPv4
+  local o1 o2 o3 o4
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  o1=$((10#${BASH_REMATCH[1]})); o2=$((10#${BASH_REMATCH[2]})); o3=$((10#${BASH_REMATCH[3]})); o4=$((10#${BASH_REMATCH[4]}))
+  (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 ))
+}
+extract_public_ipv4() { # 标准输入 -> 第一个公网 IPv4（跳过内网/环回/链路本地），取不到返回 1
+  local cand o1 o2 _
+  while read -r cand; do
+    valid_ipv4 "$cand" || continue
+    IFS=. read -r o1 o2 _ <<<"$cand"
+    case "$o1" in 10|127) continue;; esac
+    [[ "$o1" = "192" && "$o2" = "168" ]] && continue
+    [[ "$o1" = "169" && "$o2" = "254" ]] && continue
+    if [[ "$o1" = "172" ]] && (( 10#$o2 >= 16 && 10#$o2 <= 31 )); then continue; fi
+    echo "$cand"; return 0
+  done < <(grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' 2>/dev/null || true)
+  return 1
+}
+public_ip() { # 本机公网出口 IPv4：先查 state 缓存，再云元数据（Oracle vnics/instance、通用 meta-data），最后公网回显；全部失败返回 1 且不缓存
+  local ip out
+  ip="$(get_state public_ip)"
+  if valid_ipv4 "$ip"; then echo "$ip"; return 0; fi
+  out="$(curl -fsSL --max-time 3 -H 'Authorization: Bearer Oracle' http://169.254.169.254/opc/v2/vnics/ 2>/dev/null || true)"
+  ip="$(printf '%s' "$out" | extract_public_ipv4 || true)"
+  if [[ -z "$ip" ]]; then
+    out="$(curl -fsSL --max-time 3 -H 'Authorization: Bearer Oracle' http://169.254.169.254/opc/v2/instance/ 2>/dev/null || true)"
+    ip="$(printf '%s' "$out" | extract_public_ipv4 || true)"
+  fi
+  if [[ -z "$ip" ]]; then
+    out="$(curl -fsSL --max-time 3 http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)"
+    ip="$(printf '%s' "$out" | extract_public_ipv4 || true)"
+  fi
+  if [[ -z "$ip" ]]; then
+    out="$(curl -fsSL --max-time 3 https://api.ipify.org 2>/dev/null || true)"
+    ip="$(printf '%s' "$out" | extract_public_ipv4 || true)"
+  fi
+  if [[ -z "$ip" ]]; then
+    out="$(curl -fsSL --max-time 3 https://ifconfig.me/ip 2>/dev/null || true)"
+    ip="$(printf '%s' "$out" | extract_public_ipv4 || true)"
+  fi
+  valid_ipv4 "$ip" || return 1
+  set_state public_ip "$ip"
+  echo "$ip"
+}
+domain_resolves_to_local() { # domain_resolves_to_local <域名>：解析 IP 命中任一网卡地址或公网 IP 即算本机（兼容 Oracle/AWS 等 1:1 NAT 云主机）
+  local domain="$1" resolved nics pub r matched=""
+  resolved="$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u || true)"
   [[ -n "$resolved" ]] || { error "域名 $domain 解析不到任何 IP。"; return 1; }
-  echo "$resolved" | grep -qx "$ip" || { error "域名解析到的 IP（$resolved）不含本机 IP（$ip），请先把域名解析到本机。"; return 1; }
-  info "域名 $domain 已解析到本机 $ip。"
+  nics="$(local_ips || true)"
+  pub="$(public_ip || true)"
+  [[ -n "$nics" || -n "$pub" ]] || { warn "取不到本机 IP（网卡地址为空、公网 IP 也获取失败），无法校验。"; return 2; }
+  while read -r r; do
+    [[ -n "$r" ]] || continue
+    if ip_in_list "$r" "$nics"; then matched="$r（网卡）"; break; fi
+    if [[ -n "$pub" && "$r" = "$pub" ]]; then matched="$r（公网）"; break; fi
+  done <<<"$resolved"
+  if [[ -z "$matched" ]]; then
+    error "域名解析到的 IP（$(echo $resolved)）既不在本机网卡 IP（$(echo $nics)）里，也未匹配到公网 IP（${pub:-未获取到，云元数据与公网回显均失败}），请先把域名解析到本机。"
+    return 1
+  fi
+  info "域名 $domain 已解析到本机 $matched。"
 }
 valid_domain() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [[ "$1" = *.* ]]; }
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
