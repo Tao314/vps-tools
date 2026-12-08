@@ -12,7 +12,7 @@ HY2_DEFAULT_PORT="30443"
 HY2_HOP_SERVICE="hy2-porthop"
 HY2_HOP_UNIT="/etc/systemd/system/${HY2_HOP_SERVICE}.service"
 HY2_HOP_DEFAULT_RANGE="30000-39999"
-HY2_MASQUERADE_DEFAULT_URL="https://www.wikipedia.org"
+HY2_MASQUERADE_DEFAULT_URL="https://www.microsoft.com"
 # 本文件所在目录：端口跳跃的 systemd 单元要回调本文件里的 hy2_hop_rules 函数
 HY2_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo /usr/local/share/vps-tools/lib)"
 
@@ -73,7 +73,7 @@ hy2_heal_state() {
   return 0
 }
 
-hy2_install() { # hy2_install <域名> <密码> <端口> [混淆开关 0/1] [伪装站地址] [端口跳跃开关 0/1]（后三项缺省 = 关/默认维基百科/关，老调用方不传就是旧行为）
+hy2_install() { # hy2_install <域名> <密码> <端口> [混淆开关 0/1] [伪装站地址] [端口跳跃开关 0/1]（后三项缺省 = 关/默认微软/关，老调用方不传就是旧行为）
   local domain="$1" password="$2" port="${3:-$HY2_DEFAULT_PORT}"
   local obfs_on="${4:-0}" masq_url="${5:-$HY2_MASQUERADE_DEFAULT_URL}" hop_on="${6:-0}"
   step "安装 Hysteria2 v${HY2_VERSION}"
@@ -105,7 +105,7 @@ quic:
 masquerade:
   type: proxy
   proxy:
-    # 伪装站默认维基百科：不跳转、打开就是完整 200 内容、长期稳定；163 等国内大站会 301 跳到自己域名，伪装就失效了
+    # 伪装站默认微软：不跳转、打开就是完整 200 内容、长期稳定；163 等国内大站会 301 跳到自己域名，伪装就失效了
     url: ${masq_url}
     rewriteHost: true
 EOF

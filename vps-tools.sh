@@ -110,7 +110,7 @@ install_wizard() { # install_wizard <trojan|xray|hy2>
       read -rp "伪装站地址（回车用默认 $HY2_MASQUERADE_DEFAULT_URL）： " masq_in || masq_in=""
       masq_url="${masq_in:-$HY2_MASQUERADE_DEFAULT_URL}"
       hy2_masquerade_check "$masq_url" && break
-      if confirm "这个伪装站用不了，换用默认维基百科继续吗？"; then masq_url="$HY2_MASQUERADE_DEFAULT_URL"; break; fi
+      if confirm "这个伪装站用不了，换用默认微软继续吗？"; then masq_url="$HY2_MASQUERADE_DEFAULT_URL"; break; fi
       echo "请重新输入伪装站地址。"
     done
     echo "[8/$total] 端口跳跃"
