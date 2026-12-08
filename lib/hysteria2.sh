@@ -19,6 +19,38 @@ HY2_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || ech
 hy2_installed() { [[ -x "$HY2_BIN" && -f "$HY2_CONFIG" ]]; }
 hy2_running() { systemctl is-active --quiet "$HY2_SERVICE" 2>/dev/null; }
 
+# --- 监听地址根治：Hy2 一律绑主网卡 IPv4，不用通配 ---
+# 机器上有 WARP 策略路由时，通配 listen: :端口 的回包源地址会被选成 WARP 接口地址、从 WARP 出口走，
+# 公网客户端不认这个源地址，握手永远超时（sj1 实锤）；绑到主网卡地址后回包走正常网卡。TCP 的 Xray 无此问题。
+hy2_listen_addr() { # -> 主网卡 IPv4 打到 stdout（会被 $() 捕获，本函数不打任何提示）：优先 ip route get 的 src，其次 hostname -I 第一个 IPv4；都拿不到就输出空，调用方回退通配，绝不让安装失败
+  local addr=""
+  if command -v ip >/dev/null 2>&1; then
+    addr="$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | head -1 | awk '{print $2}' || true)"
+  fi
+  if [[ ! "$addr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    addr="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)"
+  fi
+  [[ "$addr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && echo "$addr" || echo ""
+}
+
+hy2_bind_listen() { # hy2_bind_listen <文件>：把文件里的通配 listen: :端口 原地改成 listen: <主网卡IP>:端口，只改这一行、其余逐字不变（cat 回写保留原文件权限）；已是绑定形式、文件不存在、或检测不到主网卡 IP 时什么都不做。改了返回 0，没改返回 1
+  local f="$1" addr port tmp
+  [[ -f "$f" ]] || return 1
+  grep -qE '^listen:[[:space:]]*:[0-9]+[[:space:]]*$' "$f" || return 1
+  addr="$(hy2_listen_addr)"
+  [[ -n "$addr" ]] || return 1
+  port="$(grep -E '^listen:' "$f" | head -1 | grep -oE '[0-9]+[[:space:]]*$' | tr -d ' ')"
+  [[ -n "$port" ]] || return 1
+  tmp="$(mktemp)"
+  if LISTEN_ADDR="$addr" LISTEN_PORT="$port" awk '
+    /^listen:[[:space:]]*:[0-9]+[[:space:]]*$/ && !done {print "listen: " ENVIRON["LISTEN_ADDR"] ":" ENVIRON["LISTEN_PORT"]; done=1; next}
+    {print}
+  ' "$f" > "$tmp"; then
+    cat "$tmp" > "$f"; rm -f "$tmp"; return 0
+  fi
+  rm -f "$tmp"; return 1
+}
+
 # --- 老装补 QUIC 保活段：新装模板里有，老装的 config 没有，进管理菜单时自动补（只补段，不重启）---
 hy2_ensure_quic() { # 已有顶层 quic 段就什么都不做；没有就备份 -> 追加标准段（与安装模板完全一致）-> 校验 -> 原子写
   if [[ "$DRY_RUN" = "1" ]]; then
@@ -41,6 +73,7 @@ quic:
   keepAlivePeriod: 10s
 EOF
   } >> "$tmp"
+  hy2_bind_listen "$tmp" || true # 顺带把通配 listen 改绑主网卡地址（同文件重写一并处理，生效时机同 quic：下次重启）
   if validate_yaml "$tmp"; then
     atomic_write "$HY2_CONFIG" "$tmp"
     info "已自动补上 QUIC 保活段（maxIdleTimeout: 60s、keepAlivePeriod: 10s），重启 Hysteria2 后生效：可用菜单 4) 重启，或等下次因其他操作重启时一并生效。"
@@ -70,6 +103,24 @@ hy2_heal_state() {
       if [[ -n "$domain" ]]; then set_state hy2_domain "$domain"; info "状态里的 Hy2 域名是空的，已从证书路径回读：$domain"; fi
     fi
   fi
+  # 存量自愈：listen 还是通配 :端口 就改绑主网卡 IP（WARP 分流下通配监听公网连不上，见 hy2_listen_addr 注释）；只改 listen 一行，备份->改写->校验->原子写，服务在跑就重启生效；检测不到网卡地址或配置校验不过就跳过不改
+  if [[ "$DRY_RUN" != "1" ]] && grep -qE '^listen:[[:space:]]*:[0-9]+[[:space:]]*$' "$HY2_CONFIG"; then
+    local ltmp lbak
+    ltmp="$(mktemp)"; cat "$HY2_CONFIG" > "$ltmp"
+    if hy2_bind_listen "$ltmp"; then
+      if validate_yaml "$ltmp" && hy2_config_structure_ok "$ltmp" 0; then
+        lbak="$(backup_file "$HY2_CONFIG" "hy2-listen")"; [[ -n "$lbak" ]] && info "改 Hy2 监听地址前已备份原配置：$lbak"
+        atomic_write "$HY2_CONFIG" "$ltmp"
+        info "已把 Hy2 监听从通配改绑主网卡地址：$(grep -E '^listen:' "$HY2_CONFIG" | head -1 | tr -d ' ')"
+        if hy2_running; then
+          systemctl restart "$HY2_SERVICE" 2>/dev/null && info "Hysteria2 已重启，新监听地址生效。" || warn "Hysteria2 重启失败，请手动重启使新监听地址生效。"
+        fi
+      else
+        error "改 Hy2 监听地址后的配置校验没过，原配置没动。"
+      fi
+    fi
+    rm -f "$ltmp"
+  fi
   return 0
 }
 
@@ -85,10 +136,14 @@ hy2_install() { # hy2_install <域名> <密码> <端口> [混淆开关 0/1] [伪
   # 混淆密码在生成配置前备好（state 复用/随机生成，与管理菜单开启混淆是同一套规矩）
   local obfs_pw=""
   if [[ "$obfs_on" = "1" ]]; then obfs_pw="$(hy2_obfs_resolve_password)"; fi
+  # 监听绑主网卡 IPv4（WARP 分流下通配监听公网连不上，见 hy2_listen_addr 注释）；检测不到地址才回退通配，绝不让安装失败
+  local listen_addr listen_bind
+  listen_addr="$(hy2_listen_addr)"
+  if [[ -n "$listen_addr" ]]; then listen_bind="${listen_addr}:${port}"; else listen_bind=":${port}"; warn "没检测到主网卡 IPv4，Hy2 监听先用通配地址；若本机装了 WARP 分流，公网客户端可能连不上。"; fi
   # 服务端配置先在临时目录里整份生成并校验（干跑也生成、只打印不落盘），校验不过不写入
   local cfg="$workdir/config.yaml"
   cat > "$cfg" <<EOF
-listen: :${port}
+listen: ${listen_bind}
 tls:
   cert: ${VPS_TOOLS_CERTS}/${domain}.crt
   key: ${VPS_TOOLS_CERTS}/${domain}.key
@@ -359,6 +414,7 @@ hy2_obfs_apply() { # hy2_obfs_apply <on|off> [混淆密码]：备份 -> 改 obfs
   if [[ "$mode" = "on" ]]; then
     { echo "obfs:"; echo "  type: salamander"; echo "  salamander:"; echo "    password: $(hy2_yaml_sq "$pw")"; } >> "$tmp"
   fi
+  hy2_bind_listen "$tmp" || true # 整份重写顺带把通配 listen 改绑主网卡地址（与安装模板口径一致）
   validate_yaml "$tmp" || { error "改完的配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
   hy2_config_structure_ok "$tmp" "$want_obfs" || { error "改完的配置结构自检没过（auth/obfs 密码层级不对），原配置没动。"; rm -f "$tmp"; return 1; }
   atomic_write "$HY2_CONFIG" "$tmp"; rm -f "$tmp"
@@ -449,6 +505,7 @@ hy2_masquerade_apply() { # hy2_masquerade_apply <伪装站地址>：备份 -> �
     inm && !done && /^[[:space:]]+url[[:space:]]*:/ {match($0, /^[[:space:]]*/); printf "%surl: %s\n", substr($0, 1, RLENGTH), ENVIRON["MASQ_URL"]; done=1; next}
     {print}
   ' "$HY2_CONFIG" > "$tmp"
+  hy2_bind_listen "$tmp" || true # 整份重写顺带把通配 listen 改绑主网卡地址（与安装模板口径一致）
   grep -qF "url: $newurl" "$tmp" || { error "没在配置的 masquerade 段里找到 url 行，原配置没动。"; rm -f "$tmp"; return 1; }
   validate_yaml "$tmp" || { error "改完的配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
   hy2_config_structure_ok "$tmp" 0 || { error "改完的配置结构自检没过（auth 密码层级不对），原配置没动。"; rm -f "$tmp"; return 1; }

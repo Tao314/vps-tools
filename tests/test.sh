@@ -86,7 +86,7 @@ check "自愈回填端口" "grep -q '^hy2_port=30443' /tmp/vps-tools-heal/state.
 check "自愈回填密码（去引号）" "grep -q '^hy2_password=healpass123' /tmp/vps-tools-heal/state.conf"
 check "自愈回填域名（证书文件名）" "grep -q '^hy2_domain=example.com' /tmp/vps-tools-heal/state.conf"
 check "自愈后 URI 无空段" "grep -q 'hysteria2://healpass123@example.com:30443/?sni=example.com' /tmp/vps-tools-heal/clients/hy2-example.com.txt"
-check "老装补 quic 段且只补一次" "grep -q 'keepAlivePeriod: 10s' /tmp/vps-tools-heal/config.yaml && [ \"$(grep -c '^quic:' /tmp/vps-tools-heal/config.yaml)\" = '1' ] && grep -q '^listen: :30443' /tmp/vps-tools-heal/config.yaml"
+check "老装补 quic 段且只补一次" "grep -q 'keepAlivePeriod: 10s' /tmp/vps-tools-heal/config.yaml && [ \"$(grep -c '^quic:' /tmp/vps-tools-heal/config.yaml)\" = '1' ] && grep -qE '^listen: ([0-9.]+)?:30443$' /tmp/vps-tools-heal/config.yaml"
 ( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-heal2
   rm -rf /tmp/vps-tools-heal2; mkdir -p /tmp/vps-tools-heal2
   source lib/core.sh; source lib/hysteria2.sh
@@ -458,7 +458,7 @@ check "伪装站校验：200 直达放行" "grep -q MASQ_200_OK /tmp/vps-tools-m
 # 16. Hy2 服务端配置结构断言：用 python3 yaml 解析生成结果，验键的落点而不是文本出现
 # （文本 grep 验不出层级错位：密码跑到顶层照样能 grep 到、YAML 语法也合法、服务照样能启动，但实际没密码）
 # 从向导干跑输出里抽服务端配置块：从第一行 listen: 起，只收 YAML 行（缩进/注释/已知顶层键），遇到 UI 行就停
-extract_hy2_cfg() { awk '/^listen: :/{p=1} p{ if ($0 ~ /^([ \t]|#)/ || $0 ~ /^(listen|tls|auth|quic|masquerade|obfs):/) print; else exit }' "$1" > "$2"; }
+extract_hy2_cfg() { awk '/^listen: /{p=1} p{ if ($0 ~ /^([ \t]|#)/ || $0 ~ /^(listen|tls|auth|quic|masquerade|obfs):/) print; else exit }' "$1" > "$2"; }
 cat > /tmp/yaml-struct-check.py <<'PYEOF'
 import sys
 import yaml
@@ -548,6 +548,126 @@ check "结构断言 masquerade_apply：只动 url、auth/obfs 不受损" "struct
 check "结构断言 obfs_apply 关：obfs 段干净移除、auth 与伪装站还在" "struct_check /tmp/vps-tools-hy2struct/after-off.yaml no_bare_password absent obfs eq auth.password basepw123 eq masquerade.proxy.url https://example.net"
 check "结构自检函数：顶层裸 password 的坏配置被拒" "grep -q STRUCT_GUARD_OK /tmp/vps-tools-hy2struct.out"
 check "结构自检函数：正确配置在要求混淆时放行" "grep -q STRUCT_GUARD_ON_OK /tmp/vps-tools-hy2struct.out"
+
+# 17. Hy2 监听绑主网卡地址根治：WARP 策略路由下通配 listen 的回包源地址被选成 WARP 接口地址、从 WARP 出口走，公网握手永远超时（sj1 实锤）
+check "Hy2 模板 listen 走绑定变量不再写死通配" "grep -q 'listen: \${listen_bind}' lib/hysteria2.sh && ! grep -q '^listen: :' lib/hysteria2.sh"
+# 地址检测打桩：ip route get 的 src 优先 / ip 失败回退 hostname -I / 全失败回空
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-test
+  source lib/core.sh; source lib/hysteria2.sh
+  ip() { echo "1.1.1.1 via 10.0.0.1 dev ens3 src 10.0.0.173 uid 0"; echo "    cache"; }
+  echo "ADDR_ROUTE=$(hy2_listen_addr)"
+  ip() { return 1; }
+  hostname() { echo "192.168.1.5 fd00::1"; }
+  echo "ADDR_HOSTNAME=$(hy2_listen_addr)"
+  hostname() { echo "fd00::1"; }
+  echo "ADDR_NONE=[$(hy2_listen_addr)]"
+) >/tmp/vps-tools-listenaddr.out 2>&1
+check "监听地址检测：优先 ip route get 的 src" "grep -q '^ADDR_ROUTE=10.0.0.173$' /tmp/vps-tools-listenaddr.out"
+check "监听地址检测：ip 失败回退 hostname -I 第一个 IPv4" "grep -q '^ADDR_HOSTNAME=192.168.1.5$' /tmp/vps-tools-listenaddr.out"
+check "监听地址检测：全失败回空（回退通配不中断）" "grep -q '^ADDR_NONE=\[\]$' /tmp/vps-tools-listenaddr.out"
+# 干跑安装生成：桩 ip 定住检测结果，断言 listen 是绑定形式；检测全失败时回退通配且安装不失败
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-listeninst
+  rm -rf /tmp/vps-tools-listeninst
+  source lib/core.sh; source lib/hysteria2.sh
+  detect_os_arch
+  ip() { echo "1.1.1.1 via 10.0.0.1 dev ens3 src 10.0.0.173 uid 0"; }
+  hy2_install example.com testpw 30443
+) >/tmp/vps-tools-listeninst.out 2>&1
+check "干跑安装生成配置 listen 绑主网卡地址" "grep -q '^listen: 10.0.0.173:30443$' /tmp/vps-tools-listeninst.out"
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-listenfb
+  rm -rf /tmp/vps-tools-listenfb
+  source lib/core.sh; source lib/hysteria2.sh
+  detect_os_arch
+  ip() { return 1; }
+  hostname() { echo "fd00::1"; }
+  hy2_install example.com testpw 30443
+) >/tmp/vps-tools-listenfb.out 2>&1
+check "检测不到地址时安装回退通配 listen 不失败" "grep -q '^listen: :30443$' /tmp/vps-tools-listenfb.out"
+# 存量自愈：通配 listen 被改绑、只动 listen 一行、改前留备份、服务在跑触发重启（ip/systemctl 打桩）
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-listenheal VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-listenheal-backup VPS_TOOLS_LOG=/tmp/vps-tools-listenheal.log
+  rm -rf /tmp/vps-tools-listenheal /tmp/vps-tools-listenheal-backup; mkdir -p /tmp/vps-tools-listenheal/certs
+  source lib/core.sh; source lib/hysteria2.sh
+  HY2_CONFIG=/tmp/vps-tools-listenheal/config.yaml
+  ip() { echo "1.1.1.1 via 10.0.0.1 dev ens3 src 10.0.0.173 uid 0"; }
+  systemctl() { echo "SYSTEMCTL $*" >> /tmp/vps-tools-listenheal/systemctl.log; return 0; }
+  cat > "$HY2_CONFIG" <<'YAML'
+listen: :30443
+tls:
+  cert: /tmp/vps-tools-listenheal/certs/example.com.crt
+  key: /tmp/vps-tools-listenheal/certs/example.com.key
+auth:
+  type: password
+  password: 'healpw123'
+masquerade:
+  type: proxy
+  proxy:
+    url: https://www.microsoft.com
+    rewriteHost: true
+YAML
+  sed 's/^listen: :30443/listen: 10.0.0.173:30443/' "$HY2_CONFIG" > /tmp/vps-tools-listenheal/expected.yaml
+  hy2_heal_state
+) >/tmp/vps-tools-listenheal.out 2>&1
+check "自愈改写 listen 为绑定形式" "grep -q '^listen: 10.0.0.173:30443$' /tmp/vps-tools-listenheal/config.yaml"
+check "自愈改写只动 listen 行（其余逐字不变）" "diff -q /tmp/vps-tools-listenheal/expected.yaml /tmp/vps-tools-listenheal/config.yaml >/dev/null"
+check "自愈改写前留了备份" "ls /tmp/vps-tools-listenheal-backup/hy2-listen/*config.yaml >/dev/null 2>&1"
+check "自愈改写后服务在跑已重启" "grep -q 'SYSTEMCTL restart hysteria-server' /tmp/vps-tools-listenheal/systemctl.log"
+# 自愈跳过：检测不到地址不改、已是绑定形式不改
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-listenskip VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-listenskip-backup
+  rm -rf /tmp/vps-tools-listenskip /tmp/vps-tools-listenskip-backup; mkdir -p /tmp/vps-tools-listenskip/certs
+  source lib/core.sh; source lib/hysteria2.sh
+  HY2_CONFIG=/tmp/vps-tools-listenskip/config.yaml
+  systemctl() { return 0; }
+  cat > "$HY2_CONFIG" <<'YAML'
+listen: :30443
+tls:
+  cert: /tmp/vps-tools-listenskip/certs/example.com.crt
+  key: /tmp/vps-tools-listenskip/certs/example.com.key
+auth:
+  type: password
+  password: 'skippw123'
+YAML
+  cp "$HY2_CONFIG" /tmp/vps-tools-listenskip/orig.yaml
+  ip() { return 1; }
+  hostname() { echo "fd00::1"; }
+  hy2_heal_state
+  diff -q /tmp/vps-tools-listenskip/orig.yaml "$HY2_CONFIG" >/dev/null && echo SKIP_NOADDR_OK || echo SKIP_NOADDR_BAD
+  ip() { echo "1.1.1.1 via 10.0.0.1 dev ens3 src 10.0.0.173 uid 0"; }
+  sed -i 's/^listen: :30443/listen: 192.168.9.9:30443/' "$HY2_CONFIG"
+  cp "$HY2_CONFIG" /tmp/vps-tools-listenskip/bound.yaml
+  hy2_heal_state
+  diff -q /tmp/vps-tools-listenskip/bound.yaml "$HY2_CONFIG" >/dev/null && echo SKIP_BOUND_OK || echo SKIP_BOUND_BAD
+) >/tmp/vps-tools-listenskip.out 2>&1
+check "自愈跳过：检测不到地址不改配置" "grep -q SKIP_NOADDR_OK /tmp/vps-tools-listenskip.out"
+check "自愈跳过：已是绑定形式不改配置" "grep -q SKIP_BOUND_OK /tmp/vps-tools-listenskip.out"
+# 改写类路径顺带规范化：masquerade_apply / obfs_apply 重写配置时把通配 listen 改绑（ip/systemctl 打桩）
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-listenapply VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-listenapply-backup VPS_TOOLS_LOG=/tmp/vps-tools-listenapply.log
+  rm -rf /tmp/vps-tools-listenapply /tmp/vps-tools-listenapply-backup; mkdir -p /tmp/vps-tools-listenapply/certs
+  source lib/core.sh; source lib/hysteria2.sh
+  HY2_CONFIG=/tmp/vps-tools-listenapply/config.yaml
+  ip() { echo "1.1.1.1 via 10.0.0.1 dev ens3 src 10.0.0.173 uid 0"; }
+  systemctl() { return 0; }
+  cat > "$HY2_CONFIG" <<'YAML'
+listen: :30443
+tls:
+  cert: /tmp/vps-tools-listenapply/certs/example.com.crt
+  key: /tmp/vps-tools-listenapply/certs/example.com.key
+auth:
+  type: password
+  password: 'applypw123'
+masquerade:
+  type: proxy
+  proxy:
+    url: https://www.microsoft.com
+    rewriteHost: true
+YAML
+  hy2_masquerade_apply https://example.net
+  grep -q '^listen: 10.0.0.173:30443$' "$HY2_CONFIG" && echo APPLY_MASQ_BOUND_OK || echo APPLY_MASQ_BOUND_BAD
+  sed -i 's/^listen: 10.0.0.173:30443/listen: :30443/' "$HY2_CONFIG"
+  hy2_obfs_apply on applyobfspw123
+  grep -q '^listen: 10.0.0.173:30443$' "$HY2_CONFIG" && echo APPLY_OBFS_BOUND_OK || echo APPLY_OBFS_BOUND_BAD
+) >/tmp/vps-tools-listenapply.out 2>&1
+check "masquerade_apply 重写时通配 listen 改绑" "grep -q APPLY_MASQ_BOUND_OK /tmp/vps-tools-listenapply.out"
+check "obfs_apply 重写时通配 listen 改绑" "grep -q APPLY_OBFS_BOUND_OK /tmp/vps-tools-listenapply.out"
 
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
