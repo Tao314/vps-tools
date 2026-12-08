@@ -187,13 +187,15 @@ valid_domain() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [[ "
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 
 # --- 密码：留空默认 16 个 0，弱密码提醒一次不硬拦 ---
-password_prompt() { # password_prompt <协议名> -> 输出密码
-  local name="$1" pw pw2 warned=0
+# 纪律：本函数靠 stdout 返回密码、调用方一律 $(...) 捕获，所以提示/警告/确认全走 stderr，
+# stdout 只许出现密码本身（warn 默认打 stdout，曾把“[注意] 已使用默认密码…”整行当成密码写进链接，sj2 实测踩过）。
+password_prompt() { # password_prompt <协议名> -> 只把密码打到 stdout
+  local name="$1" pw
   read -rp "设置 ${name} 密码（留空默认 16 个 0，建议 16 位）： " pw
-  if [[ -z "$pw" ]]; then pw="0000000000000000"; warn "已使用默认密码 16 个 0，请尽快改成强密码。"; echo "$pw"; return 0; fi
+  if [[ -z "$pw" ]]; then pw="0000000000000000"; warn "已使用默认密码 16 个 0，请尽快改成强密码。" >&2; echo "$pw"; return 0; fi
   if [[ ${#pw} -lt 12 ]]; then
-    warn "密码不足 12 位，强度弱。"
-    confirm "确认继续用这个弱密码吗？" || { password_prompt "$name"; return 0; }
+    warn "密码不足 12 位，强度弱。" >&2
+    confirm "确认继续用这个弱密码吗？" >&2 || { password_prompt "$name"; return 0; }
   fi
   echo "$pw"
 }

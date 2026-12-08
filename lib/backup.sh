@@ -8,7 +8,7 @@ do_backup() { # do_backup [备注] -> 备份文件路径
   local note="${1:-manual}" dest
   dest="${VPS_TOOLS_BACKUP_DIR}/backup-$(date +%Y%m%d-%H%M%S).tar.gz"
   mkdir -p "$VPS_TOOLS_BACKUP_DIR"
-  if [[ "$DRY_RUN" = "1" ]]; then info "[干跑] 备份到 $dest"; echo "$dest"; return 0; fi
+  if [[ "$DRY_RUN" = "1" ]]; then info "[干跑] 备份到 $dest" >&2; echo "$dest"; return 0; fi # 本函数靠 stdout 返回备份路径，UI 提示走 stderr，别混进返回值
   tar -czf "$dest" -C / "$VPS_TOOLS_DIR" etc/trojan etc/hysteria usr/local/etc/xray 2>/dev/null || tar -czf "$dest" "$VPS_TOOLS_DIR" 2>/dev/null || { error "备份失败。"; return 1; }
   chmod 600 "$dest"
   # 只保留最新 10 份

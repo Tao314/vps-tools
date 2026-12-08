@@ -369,6 +369,36 @@ check "域名校验：无公网 IP 且解析无关时拒绝并提示未获取到
 check "public_ip：回显成功返回该 IP" "grep -q PUBIP_FETCH_OK /tmp/vps-tools-domain3.out"
 check "public_ip：成功后缓存进 state" "grep -q PUBIP_CACHE_OK /tmp/vps-tools-domain3.out"
 
+# 14. 密码捕获纯净度回归（sj2 实测）：password_prompt 靠 stdout 返回密码、调用方 $(...) 捕获，
+# 函数内的警告曾走 stdout 被整行当成密码写进 state/配置/链接（小火箭导入密码变成 "[注意] 已使用默认密码…"）。
+# 纪律：密码函数 stdout 只许有密码本身，提示/警告/确认全走 stderr。
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-pwtest
+  rm -rf /tmp/vps-tools-pwtest; mkdir -p /tmp/vps-tools-pwtest
+  source lib/core.sh
+  pw="$(printf '\n' | password_prompt Hysteria2 2>/tmp/vps-tools-pwtest/err1)"
+  [[ "$pw" = "0000000000000000" ]] && echo PW_DEFAULT_OK || echo "PW_DEFAULT_BAD[$pw]"
+  grep -q '已使用默认密码' /tmp/vps-tools-pwtest/err1 && echo PW_DEFAULT_WARN_STDERR_OK || echo PW_DEFAULT_WARN_STDERR_BAD
+  pw2="$(printf 'abc123\ny\n' | password_prompt Trojan 2>/dev/null)"
+  [[ "$pw2" = "abc123" ]] && echo PW_WEAK_OK || echo "PW_WEAK_BAD[$pw2]"
+  pw3="$(printf 'abc123\nn\nStr0ngPassword!\n' | password_prompt Trojan 2>/dev/null)"
+  [[ "$pw3" = "Str0ngPassword!" ]] && echo PW_WEAK_RETRY_OK || echo "PW_WEAK_RETRY_BAD[$pw3]"
+  pw4="$(printf 'Str0ngPassword!\n' | password_prompt Trojan 2>/dev/null)"
+  [[ "$pw4" = "Str0ngPassword!" ]] && echo PW_STRONG_OK || echo "PW_STRONG_BAD[$pw4]"
+) >/tmp/vps-tools-pwtest.out 2>&1
+check "password_prompt 留空：捕获值严格等于 16 个 0（无 ANSI/中文夹带）" "grep -q PW_DEFAULT_OK /tmp/vps-tools-pwtest.out"
+check "password_prompt 留空：默认密码警告改走 stderr" "grep -q PW_DEFAULT_WARN_STDERR_OK /tmp/vps-tools-pwtest.out"
+check "password_prompt 弱密码确认继续：捕获值干净" "grep -q PW_WEAK_OK /tmp/vps-tools-pwtest.out"
+check "password_prompt 弱密码拒绝后重输：捕获值干净" "grep -q PW_WEAK_RETRY_OK /tmp/vps-tools-pwtest.out"
+check "password_prompt 强密码：捕获值原样" "grep -q PW_STRONG_OK /tmp/vps-tools-pwtest.out"
+# 同类审计点：do_backup 靠 stdout 返回备份路径，干跑分支的 info 提示曾混在返回值前面，一并改走 stderr
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-bkclean VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-bkclean-backup VPS_TOOLS_LOG=/tmp/vps-tools-bkclean.log
+  rm -rf /tmp/vps-tools-bkclean /tmp/vps-tools-bkclean-backup; mkdir -p /tmp/vps-tools-bkclean
+  source lib/core.sh; source lib/backup.sh
+  out="$(do_backup audit-check 2>/dev/null)"
+  [[ "$out" = "/tmp/vps-tools-bkclean-backup/backup-"*.tar.gz ]] && echo BACKUP_CLEAN_OK || echo "BACKUP_CLEAN_BAD[$out]"
+) >/tmp/vps-tools-bkclean.out 2>&1
+check "do_backup 干跑：捕获值只有备份路径、无 UI 文字" "grep -q BACKUP_CLEAN_OK /tmp/vps-tools-bkclean.out"
+
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
 [[ "$FAIL" -eq 0 ]]
