@@ -399,6 +399,62 @@ check "password_prompt 强密码：捕获值原样" "grep -q PW_STRONG_OK /tmp/v
 ) >/tmp/vps-tools-bkclean.out 2>&1
 check "do_backup 干跑：捕获值只有备份路径、无 UI 文字" "grep -q BACKUP_CLEAN_OK /tmp/vps-tools-bkclean.out"
 
+# 15. 安装向导：Hy2 加长版三问（混淆/伪装站/端口跳跃，确认前问、默认关/默认维基百科/默认关）+ Trojan/Xray 向导不变
+# PATH 桩：getent 让域名解析命中 stub 公网 IP、curl 回 stub 公网 IP、ss 假装 80 在听（SSL 步不再追问）、hostname 给内网 IP
+rm -rf /tmp/vps-tools-wizbin; mkdir -p /tmp/vps-tools-wizbin
+printf '#!/bin/sh\necho "203.0.113.9 STREAM stub"\n' > /tmp/vps-tools-wizbin/getent
+printf '#!/bin/sh\nif [ "${1:-}" = "-I" ]; then echo "10.0.0.173"; else echo stubhost; fi\n' > /tmp/vps-tools-wizbin/hostname
+printf '#!/bin/sh\necho "203.0.113.9"\n' > /tmp/vps-tools-wizbin/curl
+printf '#!/bin/sh\necho "LISTEN 0 4096 0.0.0.0:80 0.0.0.0:*"\n' > /tmp/vps-tools-wizbin/ss
+chmod +x /tmp/vps-tools-wizbin/*
+wiz_run() { # wiz_run <场景名> <协议> <标准输入>：干跑跑一遍安装向导，输出落 /tmp/vps-tools-<场景名>.out，状态/客户端落在同名目录
+  local name="$1" proto="$2" input="$3"
+  rm -rf "/tmp/vps-tools-$name"
+  printf '%s' "$input" | env PATH="/tmp/vps-tools-wizbin:$PATH" VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR="/tmp/vps-tools-$name" VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-wiz-backup VPS_TOOLS_LOG=/tmp/vps-tools-wiz.log bash vps-tools.sh install "$proto" >"/tmp/vps-tools-$name.out" 2>&1
+}
+wiz_run wizdef hy2 $'example.com\n\n\n\n\n\ny\n'
+wiz_run wizobfs hy2 $'example.com\nStr0ngPassword!\n\ny\n\n\ny\n'
+wiz_run wizmasq hy2 $'example.com\nStr0ngPassword!\n\n\nhttps://example.org\n\ny\n'
+wiz_run wizbad hy2 $'example.com\nStr0ngPassword!\n\n\nhttp://bad.example\ny\n\ny\n'
+wiz_run wizhop hy2 $'example.com\nStr0ngPassword!\n\n\n\ny\ny\n'
+wiz_run wizcombo hy2 $'example.com\nStr0ngPassword!\n\ny\nhttps://example.org\ny\ny\n'
+wiz_run wiztrojan trojan $'example.com\nStr0ngPassword!\n\ny\n'
+wiz_run wizxray xray $'example.com\n\ny\n'
+check "干跑 Hy2 向导（全默认）：9 步标注齐全" "grep -qF '（9 步' /tmp/vps-tools-wizdef.out && grep -qF '[9/9] 确认' /tmp/vps-tools-wizdef.out"
+check "干跑 Hy2 向导（全默认）：确认页列全三项" "grep -qF '混淆：关' /tmp/vps-tools-wizdef.out && grep -qF '伪装站：https://www.wikipedia.org' /tmp/vps-tools-wizdef.out && grep -qF '端口跳跃：关' /tmp/vps-tools-wizdef.out"
+check "干跑 Hy2 向导（全默认）：服务端配置伪装站默认且无 obfs 段" "grep -qF 'url: https://www.wikipedia.org' /tmp/vps-tools-wizdef.out && ! grep -q '^obfs:' /tmp/vps-tools-wizdef.out"
+check "干跑 Hy2 向导（全默认）：客户端链接无 mport/obfs" "grep -qF 'hysteria2://0000000000000000@example.com:30443/' /tmp/vps-tools-wizdef/clients/hy2-example.com.txt && ! grep -q 'mport=' /tmp/vps-tools-wizdef/clients/hy2-example.com.txt && ! grep -q 'obfs=' /tmp/vps-tools-wizdef/clients/hy2-example.com.txt"
+check "干跑 Hy2 向导（全默认）：状态记录默认伪装站、混淆关、跳跃关" "grep -q '^hy2_masquerade_url=https://www.wikipedia.org' /tmp/vps-tools-wizdef/state.conf && grep -q '^hy2_obfs_enabled=0' /tmp/vps-tools-wizdef/state.conf && ! grep -q '^hy2_hop_enabled=1' /tmp/vps-tools-wizdef/state.conf"
+check "干跑 Hy2 向导（开混淆）：服务端配置带 obfs 段" "grep -q '^obfs:' /tmp/vps-tools-wizobfs.out && grep -qF 'type: salamander' /tmp/vps-tools-wizobfs.out"
+check "干跑 Hy2 向导（开混淆）：状态已开且独立密码已生成" "grep -q '^hy2_obfs_enabled=1' /tmp/vps-tools-wizobfs/state.conf && grep -qE '^hy2_obfs_password=[0-9a-f]{32}' /tmp/vps-tools-wizobfs/state.conf"
+WIZ_OBFS_PW="$(grep '^hy2_obfs_password=' /tmp/vps-tools-wizobfs/state.conf | cut -d= -f2-)"
+check "干跑 Hy2 向导（开混淆）：客户端链接 obfs 密码与状态一致" "grep -q \"obfs=salamander&obfs-password=${WIZ_OBFS_PW}\" /tmp/vps-tools-wizobfs/clients/hy2-example.com.txt"
+check "干跑 Hy2 向导（自定义伪装站）：服务端配置用自定义地址" "grep -qF 'url: https://example.org' /tmp/vps-tools-wizmasq.out"
+check "干跑 Hy2 向导（自定义伪装站）：状态已记录" "grep -q '^hy2_masquerade_url=https://example.org' /tmp/vps-tools-wizmasq/state.conf"
+check "干跑 Hy2 向导（伪装站校验不过）：报错后回退默认不卡死" "grep -qF '必须以 https:// 开头' /tmp/vps-tools-wizbad.out && grep -qF 'url: https://www.wikipedia.org' /tmp/vps-tools-wizbad.out"
+check "干跑 Hy2 向导（开跳跃）：有 REDIRECT 规则输出" "grep -qF '30000:39999' /tmp/vps-tools-wizhop.out && grep -qF 'REDIRECT --to-ports 30443' /tmp/vps-tools-wizhop.out"
+check "干跑 Hy2 向导（开跳跃）：状态已开且范围默认" "grep -q '^hy2_hop_enabled=1' /tmp/vps-tools-wizhop/state.conf && grep -q '^hy2_hop_range=30000-39999' /tmp/vps-tools-wizhop/state.conf"
+check "干跑 Hy2 向导（开跳跃）：客户端链接带 mport" "grep -qF 'mport=30000-39999' /tmp/vps-tools-wizhop/clients/hy2-example.com.txt"
+check "干跑 Hy2 向导（组合）：配置带 obfs 段和自定义伪装站" "grep -q '^obfs:' /tmp/vps-tools-wizcombo.out && grep -qF 'url: https://example.org' /tmp/vps-tools-wizcombo.out"
+check "干跑 Hy2 向导（组合）：链接同时带 mport 和 obfs" "grep -qF 'mport=30000-39999' /tmp/vps-tools-wizcombo/clients/hy2-example.com.txt && grep -qF 'obfs=salamander' /tmp/vps-tools-wizcombo/clients/hy2-example.com.txt"
+check "干跑 Trojan 向导：仍是 6 步且没有 Hy2 三问" "grep -qF '（6 步' /tmp/vps-tools-wiztrojan.out && grep -qF '[6/6] 确认' /tmp/vps-tools-wiztrojan.out && ! grep -qF '是否开启混淆' /tmp/vps-tools-wiztrojan.out && ! grep -qF '伪装站地址' /tmp/vps-tools-wiztrojan.out && ! grep -qF '是否开启端口跳跃' /tmp/vps-tools-wiztrojan.out"
+check "干跑 Trojan 向导：确认页摘要不变" "grep -qF '协议：trojan  域名：example.com  端口：10443' /tmp/vps-tools-wiztrojan.out"
+check "干跑 Xray 向导：仍是 6 步且没有 Hy2 三问" "grep -qF '（6 步' /tmp/vps-tools-wizxray.out && grep -qF '[6/6] 确认' /tmp/vps-tools-wizxray.out && ! grep -qF '是否开启混淆' /tmp/vps-tools-wizxray.out && ! grep -qF '伪装站地址' /tmp/vps-tools-wizxray.out && ! grep -qF '是否开启端口跳跃' /tmp/vps-tools-wizxray.out"
+check "干跑 Xray 向导：确认页摘要不变" "grep -qF '协议：xray  域名：example.com  端口：20443' /tmp/vps-tools-wizxray.out"
+# 伪装站校验函数单测（桩 curl 模拟跳转响应，向导与菜单共用同一套校验）
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-test
+  source lib/core.sh; source lib/hysteria2.sh
+  curl() { echo "301 https://www.163.com/"; }
+  hy2_masquerade_check https://www.126.com >/dev/null 2>&1 && echo MASQ_CROSS_BAD || echo MASQ_CROSS_OK
+  curl() { echo "301 https://example.org/home"; }
+  hy2_masquerade_check https://example.org >/dev/null 2>&1 && echo MASQ_SAME_OK || echo MASQ_SAME_BAD
+  curl() { echo "200 "; }
+  hy2_masquerade_check https://example.org >/dev/null 2>&1 && echo MASQ_200_OK || echo MASQ_200_BAD
+) >/tmp/vps-tools-masqcheck.out 2>&1
+check "伪装站校验：跨域名跳转被拒" "grep -q MASQ_CROSS_OK /tmp/vps-tools-masqcheck.out"
+check "伪装站校验：同域名跳转放行" "grep -q MASQ_SAME_OK /tmp/vps-tools-masqcheck.out"
+check "伪装站校验：200 直达放行" "grep -q MASQ_200_OK /tmp/vps-tools-masqcheck.out"
+
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -77,34 +77,57 @@ install_dependencies() {
   apt-get update && apt-get install -y curl ca-certificates qrencode iproute2 xz-utils unzip openssl python3
 }
 
-# 安装向导 6 步：系统检查 -> 域名 -> 密码 -> SSL -> 端口 -> 确认，确认前不改任何配置
+# 安装向导：系统检查 -> 域名 -> 密码 -> SSL -> 端口 -> 确认，确认前不改任何配置；
+# Hy2 加长版 9 步：端口之后、确认之前多问混淆 -> 伪装站 -> 端口跳跃，Trojan/Xray 仍是 6 步原样
 install_wizard() { # install_wizard <trojan|xray|hy2>
-  local proto="$1" domain password port
-  echo "== 安装向导：$proto（6 步，确认前不改任何配置）=="
-  echo "[1/6] 系统检查"; check_system || { error "系统检查未通过。"; return 1; }
-  echo "[2/6] 域名"; read -rp "域名（用户自解析到本机）： " domain
+  local proto="$1" domain password port p
+  local total=6 obfs_on=0 masq_url="" masq_in="" hop_on=0
+  [[ "$proto" = "hy2" ]] && total=9
+  echo "== 安装向导：$proto（$total 步，确认前不改任何配置）=="
+  echo "[1/$total] 系统检查"; check_system || { error "系统检查未通过。"; return 1; }
+  echo "[2/$total] 域名"; read -rp "域名（用户自解析到本机）： " domain
   valid_domain "$domain" || { error "域名格式不对。"; return 1; }
   domain_resolves_to_local "$domain" || return 1
-  echo "[3/6] 密码"
+  echo "[3/$total] 密码"
   case "$proto" in trojan|hy2) password="$(password_prompt "$proto")";; xray) password=""; info "Xray 用 UUID，不用密码。"; esac
-  echo "[4/6] SSL"
+  echo "[4/$total] SSL"
   case "$proto" in
     trojan|hy2) install_cert_for_domain "$domain" || { warn "证书未就绪，Trojan/Hy2 需要证书才能跑，请先处理证书。"; return 1; };;
     xray) info "Xray 用 Reality，不用自己的证书，跳过 SSL 申请。";;
   esac
-  echo "[5/6] 端口"
+  echo "[5/$total] 端口"
   case "$proto" in trojan) port="${TROJAN_DEFAULT_PORT}";; xray) port="${XRAY_DEFAULT_PORT}";; hy2) port="${HY2_DEFAULT_PORT}";; esac
   read -rp "端口（默认 $port）： " p; [[ -n "$p" ]] && port="$p"
   valid_port "$port" || { error "端口无效。"; return 1; }
   echo "监听：$(port_status_line "$port" tcp) / 防火墙：$(firewall_check "$port")"; security_group_hint "$domain"
-  echo "[6/6] 确认"
+  if [[ "$proto" = "hy2" ]]; then
+    echo "[6/$total] 混淆（Salamander）"
+    echo "开启后装完第一次生成的客户端配置就带 obfs 参数；不开的话装完也能在管理菜单 12) 里开。"
+    if confirm "是否开启混淆？"; then obfs_on=1; fi
+    echo "[7/$total] 伪装站"
+    echo "探测流量看到的是这个网站的内容；校验规则与管理菜单 13) 改伪装站相同（必须 https、不能跳转到另一个域名）。"
+    while true; do
+      read -rp "伪装站地址（回车用默认 $HY2_MASQUERADE_DEFAULT_URL）： " masq_in || masq_in=""
+      masq_url="${masq_in:-$HY2_MASQUERADE_DEFAULT_URL}"
+      hy2_masquerade_check "$masq_url" && break
+      if confirm "这个伪装站用不了，换用默认维基百科继续吗？"; then masq_url="$HY2_MASQUERADE_DEFAULT_URL"; break; fi
+      echo "请重新输入伪装站地址。"
+    done
+    echo "[8/$total] 端口跳跃"
+    echo "开启后 UDP $HY2_HOP_DEFAULT_RANGE 一段端口都会转发到 Hy2 端口；移动网络（5G）下可能帮倒忙，默认不开，装完也能在管理菜单 11) 里开。"
+    if confirm "是否开启端口跳跃？"; then hop_on=1; fi
+  fi
+  echo "[$total/$total] 确认"
   echo "协议：$proto  域名：$domain  端口：$port"
+  if [[ "$proto" = "hy2" ]]; then
+    echo "混淆：$([[ "$obfs_on" = "1" ]] && echo "开（Salamander）" || echo "关")  伪装站：$masq_url  端口跳跃：$([[ "$hop_on" = "1" ]] && echo "开（$HY2_HOP_DEFAULT_RANGE）" || echo "关")"
+  fi
   confirm "确认安装吗？" || { info "已取消，什么都没改。"; return 1; }
   set_state domain "$domain"
   case "$proto" in
     trojan) trojan_install "$domain" "$password" "$port" ;;
     xray) xray_install "$domain" "$port" ;;
-    hy2) hy2_install "$domain" "$password" "$port" ;;
+    hy2) hy2_install "$domain" "$password" "$port" "$obfs_on" "$masq_url" "$hop_on" ;;
   esac
 }
 

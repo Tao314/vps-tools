@@ -73,18 +73,21 @@ hy2_heal_state() {
   return 0
 }
 
-hy2_install() { # hy2_install <域名> <密码> <端口>
+hy2_install() { # hy2_install <域名> <密码> <端口> [混淆开关 0/1] [伪装站地址] [端口跳跃开关 0/1]（后三项缺省 = 关/默认维基百科/关，老调用方不传就是旧行为）
   local domain="$1" password="$2" port="${3:-$HY2_DEFAULT_PORT}"
+  local obfs_on="${4:-0}" masq_url="${5:-$HY2_MASQUERADE_DEFAULT_URL}" hop_on="${6:-0}"
   step "安装 Hysteria2 v${HY2_VERSION}"
   if port_listening "$port" udp; then error "UDP 端口 $port 已被占用，不自动改、不杀进程。"; return 1; fi
   local bin="hysteria-linux-${ARCH_LABEL}"
   local url="https://github.com/apernet/hysteria/releases/download/app/v${HY2_VERSION}/${bin}"
   local workdir; workdir="$(mktemp -d /tmp/hy2-install.XXXXXX)"
   download_verify "$url" "-" "$workdir/hysteria" || { rm -rf "$workdir"; return 1; }
-  if [[ "$DRY_RUN" != "1" ]]; then
-    install -m 755 "$workdir/hysteria" "$HY2_BIN"
-    mkdir -p /etc/hysteria
-    cat > /tmp/hy2-config.yaml <<EOF
+  # 混淆密码在生成配置前备好（state 复用/随机生成，与管理菜单开启混淆是同一套规矩）
+  local obfs_pw=""
+  if [[ "$obfs_on" = "1" ]]; then obfs_pw="$(hy2_obfs_resolve_password)"; fi
+  # 服务端配置先在临时目录里整份生成并校验（干跑也生成、只打印不落盘），校验不过不写入
+  local cfg="$workdir/config.yaml"
+  cat > "$cfg" <<EOF
 listen: :${port}
 tls:
   cert: ${VPS_TOOLS_CERTS}/${domain}.crt
@@ -103,11 +106,21 @@ masquerade:
   type: proxy
   proxy:
     # 伪装站默认维基百科：不跳转、打开就是完整 200 内容、长期稳定；163 等国内大站会 301 跳到自己域名，伪装就失效了
-    url: ${HY2_MASQUERADE_DEFAULT_URL}
+    url: ${masq_url}
     rewriteHost: true
 EOF
-    validate_yaml /tmp/hy2-config.yaml || { error "配置校验失败，未写入。"; rm -rf "$workdir"; return 1; }
-    atomic_write "$HY2_CONFIG" /tmp/hy2-config.yaml
+  # 混淆段的写法与 hy2_obfs_apply 追加的完全一致（顶层 obfs 段放最后），装完后菜单开关能接着管
+  if [[ "$obfs_on" = "1" ]]; then
+    { echo "obfs:"; echo "  type: salamander"; echo "  salamander:"; echo "    password: ${obfs_pw}"; } >> "$cfg"
+  fi
+  validate_yaml "$cfg" || { error "配置校验失败，未写入。"; rm -rf "$workdir"; return 1; }
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 将写入 $HY2_CONFIG 的服务端配置如下："
+    cat "$cfg"
+  else
+    install -m 755 "$workdir/hysteria" "$HY2_BIN"
+    mkdir -p /etc/hysteria
+    atomic_write "$HY2_CONFIG" "$cfg"
     cat > "/etc/systemd/system/${HY2_SERVICE}.service" <<EOF
 [Unit]
 Description=Hysteria2 Server
@@ -124,7 +137,13 @@ EOF
     sysctl -p /etc/sysctl.d/99-hysteria-udp.conf 2>/dev/null || true
     systemctl daemon-reload; systemctl enable --now "$HY2_SERVICE"
   fi
-  set_state hy2_installed 1; set_state hy2_port "$port"; set_state hy2_password "$password"; set_state hy2_domain "$domain"; set_state hy2_masquerade_url "$HY2_MASQUERADE_DEFAULT_URL"
+  set_state hy2_installed 1; set_state hy2_port "$port"; set_state hy2_password "$password"; set_state hy2_domain "$domain"; set_state hy2_masquerade_url "$masq_url"; set_state hy2_obfs_enabled "$obfs_on"
+  # 端口跳跃：选开就走现成的开启实现（规则+持久化单元+状态）；之前开着、这次没选就顺手关掉，保证规则与链接里的 mport 一致
+  if [[ "$hop_on" = "1" ]]; then
+    hy2_hop_enable "$HY2_HOP_DEFAULT_RANGE"
+  elif [[ "$(get_state hy2_hop_enabled)" = "1" ]]; then
+    hy2_hop_disable
+  fi
   hy2_client_config "$domain" "$password" "$port"
   rm -rf "$workdir"; info "Hysteria2 安装完成：$domain:$port（UDP）"
 }
@@ -316,18 +335,24 @@ hy2_obfs_apply() { # hy2_obfs_apply <on|off> [混淆密码]：备份 -> 改 obfs
   fi
 }
 
-hy2_obfs_enable() {
+hy2_obfs_resolve_password() { # -> 只把混淆密码打到 stdout（会被 $() 捕获，提示一律走 stderr）：state 有就复用，没有就随机生成并存 state
   local pw
-  step "开启 Hysteria2 混淆（Salamander）"
   pw="$(get_state hy2_obfs_password)"
   if [[ -z "$pw" ]]; then
     # 混淆密码独立于登录密码：首次开启随机生成并存状态，之后复用，不重新生成
     pw="$(openssl rand -hex 16 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     set_state hy2_obfs_password "$pw"
-    info "已生成独立的混淆密码并保存（与登录密码不同）。"
+    info "已生成独立的混淆密码并保存（与登录密码不同）。" >&2
   else
-    info "复用之前保存的混淆密码。"
+    info "复用之前保存的混淆密码。" >&2
   fi
+  echo "$pw"
+}
+
+hy2_obfs_enable() {
+  local pw
+  step "开启 Hysteria2 混淆（Salamander）"
+  pw="$(hy2_obfs_resolve_password)"
   hy2_obfs_apply on "$pw" || return 1
   set_state hy2_obfs_enabled 1
   info "混淆已开启。注意：客户端必须换用新配置（带 obfs 参数），旧配置会连不上。"
@@ -351,6 +376,24 @@ hy2_obfs_toggle() { # 管理菜单项：开/关混淆，完后重出客户端配
   echo "混淆当前：未开启。开启后服务端 config 加 obfs 段并重启，客户端配置会带 obfs 参数。"
   if confirm "要开启混淆吗？"; then
     hy2_obfs_enable && hy2_client_config "$(get_state domain)" "$(get_state hy2_password)" "$(hy2_hop_port)" || true
+  fi
+  return 0
+}
+
+# --- 伪装站地址校验：安装向导和管理菜单 13) 共用同一套 ---
+hy2_masquerade_host() { # hy2_masquerade_host <地址> -> 主机名（小写、去端口和路径）
+  local h="${1#*://}"; h="${h%%/*}"; h="${h%%:*}"; echo "${h,,}"
+}
+
+hy2_masquerade_check() { # hy2_masquerade_check <地址> -> 0=可用：必须 https，且不能跳转到另一个域名（原因打 stderr）；网络查不到时不拦
+  local url="$1" out code redir
+  [[ "$url" == https://* ]] || { error "伪装站地址必须以 https:// 开头。"; return 1; }
+  command -v curl >/dev/null 2>&1 || return 0
+  out="$(curl -s -o /dev/null --max-time 8 -w '%{http_code} %{redirect_url}' "$url" 2>/dev/null || true)"
+  code="${out%% *}"; redir="${out#* }"; [[ "$redir" = "$out" ]] && redir=""
+  if [[ "$code" = 3* && -n "$redir" ]] && [[ "$(hy2_masquerade_host "$url")" != "$(hy2_masquerade_host "$redir")" ]]; then
+    error "伪装站 $url 会跳转到另一个域名（$redir），探测者会被带去真站，伪装失效，请换一个不跳转的站。"
+    return 1
   fi
   return 0
 }
@@ -389,7 +432,7 @@ hy2_masquerade_change() { # 管理菜单项：改伪装站地址
   echo "要选不跳转、打开就是完整内容的站；163 这类会 301 跳到自己域名的站会让伪装失效。"
   read -rp "新伪装站地址（回车用默认 $HY2_MASQUERADE_DEFAULT_URL）： " url
   url="${url:-$HY2_MASQUERADE_DEFAULT_URL}"
-  [[ "$url" == https://* ]] || { error "伪装站地址必须以 https:// 开头。"; return 0; }
+  hy2_masquerade_check "$url" || return 0
   hy2_masquerade_apply "$url" || return 0
   set_state hy2_masquerade_url "$url"
   info "伪装站已改为：$url"
