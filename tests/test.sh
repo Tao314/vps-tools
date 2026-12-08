@@ -455,6 +455,100 @@ check "伪装站校验：跨域名跳转被拒" "grep -q MASQ_CROSS_OK /tmp/vps-
 check "伪装站校验：同域名跳转放行" "grep -q MASQ_SAME_OK /tmp/vps-tools-masqcheck.out"
 check "伪装站校验：200 直达放行" "grep -q MASQ_200_OK /tmp/vps-tools-masqcheck.out"
 
+# 16. Hy2 服务端配置结构断言：用 python3 yaml 解析生成结果，验键的落点而不是文本出现
+# （文本 grep 验不出层级错位：密码跑到顶层照样能 grep 到、YAML 语法也合法、服务照样能启动，但实际没密码）
+# 从向导干跑输出里抽服务端配置块：从第一行 listen: 起，只收 YAML 行（缩进/注释/已知顶层键），遇到 UI 行就停
+extract_hy2_cfg() { awk '/^listen: :/{p=1} p{ if ($0 ~ /^([ \t]|#)/ || $0 ~ /^(listen|tls|auth|quic|masquerade|obfs):/) print; else exit }' "$1" > "$2"; }
+cat > /tmp/yaml-struct-check.py <<'PYEOF'
+import sys
+import yaml
+c = yaml.safe_load(open(sys.argv[1]))
+assert isinstance(c, dict), "top level not a mapping"
+def getpath(dotted):
+    cur = c
+    for k in dotted.split("."):
+        assert isinstance(cur, dict) and k in cur, "missing " + dotted
+        cur = cur[k]
+    return cur
+args = sys.argv[2:]
+i = 0
+while i < len(args):
+    d = args[i]
+    if d == "no_bare_password":
+        assert 'password' not in c, "bare top-level password key"
+        i += 1
+    elif d == "eq":
+        dotted, want = args[i + 1], args[i + 2]
+        got = getpath(dotted)
+        assert str(got) == want, "%s=%r want %r" % (dotted, got, want)
+        i += 3
+    elif d == "present":
+        got = getpath(args[i + 1])
+        assert got not in (None, ""), "empty " + args[i + 1]
+        i += 2
+    elif d == "absent":
+        assert args[i + 1] not in c, "unexpected key " + args[i + 1]
+        i += 2
+    else:
+        raise AssertionError("unknown directive " + d)
+print("STRUCT_OK")
+PYEOF
+struct_check() { python3 /tmp/yaml-struct-check.py "$@" 2>/dev/null | grep -q STRUCT_OK; }
+extract_hy2_cfg /tmp/vps-tools-wizdef.out /tmp/vps-tools-wizdef.yaml
+check "结构断言 向导全默认：auth 密码嵌套、伪装默认、quic 保活、无 obfs、无裸 password" "struct_check /tmp/vps-tools-wizdef.yaml no_bare_password eq auth.password 0000000000000000 eq masquerade.proxy.url https://www.wikipedia.org eq quic.maxIdleTimeout 60s absent obfs"
+extract_hy2_cfg /tmp/vps-tools-wizobfs.out /tmp/vps-tools-wizobfs.yaml
+check "结构断言 向导开混淆：obfs.salamander.password 嵌套且与状态一致" "struct_check /tmp/vps-tools-wizobfs.yaml no_bare_password eq auth.password Str0ngPassword! eq obfs.salamander.password ${WIZ_OBFS_PW}"
+extract_hy2_cfg /tmp/vps-tools-wizmasq.out /tmp/vps-tools-wizmasq.yaml
+check "结构断言 向导自定义伪装站：masquerade.proxy.url 落点正确、无 obfs" "struct_check /tmp/vps-tools-wizmasq.yaml no_bare_password eq masquerade.proxy.url https://example.org absent obfs present auth.password"
+extract_hy2_cfg /tmp/vps-tools-wizhop.out /tmp/vps-tools-wizhop.yaml
+check "结构断言 向导开跳跃：服务端配置结构不受跳跃影响" "struct_check /tmp/vps-tools-wizhop.yaml no_bare_password eq masquerade.proxy.url https://www.wikipedia.org absent obfs present auth.password"
+WIZ_COMBO_PW="$(grep '^hy2_obfs_password=' /tmp/vps-tools-wizcombo/state.conf | cut -d= -f2-)"
+extract_hy2_cfg /tmp/vps-tools-wizcombo.out /tmp/vps-tools-wizcombo.yaml
+check "结构断言 向导组合：混淆密码嵌套且与状态一致、伪装站自定义" "struct_check /tmp/vps-tools-wizcombo.yaml no_bare_password eq obfs.salamander.password ${WIZ_COMBO_PW} eq masquerade.proxy.url https://example.org eq auth.password Str0ngPassword!"
+extract_hy2_cfg /tmp/vps-tools-wizbad.out /tmp/vps-tools-wizbad.yaml
+check "结构断言 向导伪装站回退：url 回退默认且结构正确" "struct_check /tmp/vps-tools-wizbad.yaml no_bare_password eq masquerade.proxy.url https://www.wikipedia.org present auth.password"
+check "结构断言 ensure_quic 补段后：quic 两值落点正确、auth 不受损" "struct_check /tmp/vps-tools-heal/config.yaml no_bare_password eq quic.maxIdleTimeout 60s eq quic.keepAlivePeriod 10s eq auth.password healpass123"
+# 改写类路径（obfs_apply 开/关、masquerade_apply）：非干跑真写临时配置（systemctl 打桩），逐份解析
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-hy2struct VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-hy2struct-backup VPS_TOOLS_LOG=/tmp/vps-tools-hy2struct.log
+  rm -rf /tmp/vps-tools-hy2struct /tmp/vps-tools-hy2struct-backup; mkdir -p /tmp/vps-tools-hy2struct/certs
+  source lib/core.sh; source lib/hysteria2.sh
+  HY2_CONFIG=/tmp/vps-tools-hy2struct/config.yaml
+  systemctl() { return 0; }
+  cat > "$HY2_CONFIG" <<'YAML'
+listen: :30443
+tls:
+  cert: /tmp/vps-tools-hy2struct/certs/example.com.crt
+  key: /tmp/vps-tools-hy2struct/certs/example.com.key
+auth:
+  type: password
+  password: 'basepw123'
+masquerade:
+  type: proxy
+  proxy:
+    url: https://www.wikipedia.org
+    rewriteHost: true
+YAML
+  hy2_obfs_apply on structobfspw123
+  cp "$HY2_CONFIG" /tmp/vps-tools-hy2struct/after-on.yaml
+  hy2_masquerade_apply https://example.net
+  cp "$HY2_CONFIG" /tmp/vps-tools-hy2struct/after-masq.yaml
+  hy2_obfs_apply off
+  cp "$HY2_CONFIG" /tmp/vps-tools-hy2struct/after-off.yaml
+  cat > /tmp/vps-tools-hy2struct/broken.yaml <<'YAML'
+listen: :30443
+auth:
+  type: password
+password: 'brokentoppw456'
+YAML
+  hy2_config_structure_ok /tmp/vps-tools-hy2struct/broken.yaml 0 && echo STRUCT_GUARD_BAD || echo STRUCT_GUARD_OK
+  hy2_config_structure_ok /tmp/vps-tools-hy2struct/after-on.yaml 1 && echo STRUCT_GUARD_ON_OK || echo STRUCT_GUARD_ON_BAD
+) >/tmp/vps-tools-hy2struct.out 2>&1
+check "结构断言 obfs_apply 开：salamander 密码嵌套、auth 不受损" "struct_check /tmp/vps-tools-hy2struct/after-on.yaml no_bare_password eq obfs.salamander.password structobfspw123 eq auth.password basepw123"
+check "结构断言 masquerade_apply：只动 url、auth/obfs 不受损" "struct_check /tmp/vps-tools-hy2struct/after-masq.yaml no_bare_password eq masquerade.proxy.url https://example.net eq obfs.salamander.password structobfspw123"
+check "结构断言 obfs_apply 关：obfs 段干净移除、auth 与伪装站还在" "struct_check /tmp/vps-tools-hy2struct/after-off.yaml no_bare_password absent obfs eq auth.password basepw123 eq masquerade.proxy.url https://example.net"
+check "结构自检函数：顶层裸 password 的坏配置被拒" "grep -q STRUCT_GUARD_OK /tmp/vps-tools-hy2struct.out"
+check "结构自检函数：正确配置在要求混淆时放行" "grep -q STRUCT_GUARD_ON_OK /tmp/vps-tools-hy2struct.out"
+
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
 [[ "$FAIL" -eq 0 ]]

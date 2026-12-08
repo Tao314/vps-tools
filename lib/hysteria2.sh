@@ -94,7 +94,7 @@ tls:
   key: ${VPS_TOOLS_CERTS}/${domain}.key
 auth:
   type: password
-  password: ${password}
+  password: $(hy2_yaml_sq "$password")
 quic:
   initStreamReceiveWindow: 8388608
   maxStreamReceiveWindow: 8388608
@@ -111,9 +111,10 @@ masquerade:
 EOF
   # 混淆段的写法与 hy2_obfs_apply 追加的完全一致（顶层 obfs 段放最后），装完后菜单开关能接着管
   if [[ "$obfs_on" = "1" ]]; then
-    { echo "obfs:"; echo "  type: salamander"; echo "  salamander:"; echo "    password: ${obfs_pw}"; } >> "$cfg"
+    { echo "obfs:"; echo "  type: salamander"; echo "  salamander:"; echo "    password: $(hy2_yaml_sq "$obfs_pw")"; } >> "$cfg"
   fi
   validate_yaml "$cfg" || { error "配置校验失败，未写入。"; rm -rf "$workdir"; return 1; }
+  hy2_config_structure_ok "$cfg" "$obfs_on" || { error "配置结构自检没过（auth/obfs 密码层级不对），未写入。"; rm -rf "$workdir"; return 1; }
   if [[ "$DRY_RUN" = "1" ]]; then
     info "[干跑] 将写入 $HY2_CONFIG 的服务端配置如下："
     cat "$cfg"
@@ -311,8 +312,41 @@ hy2_obfs_strip() { # hy2_obfs_strip <文件>：去掉顶层 obfs 段，结果打
   awk '/^obfs:/ {skip=1; next} skip && /^[A-Za-z]/ {skip=0} !skip {print}' "$1"
 }
 
+hy2_yaml_sq() { # hy2_yaml_sq <值> -> YAML 单引号字符串：密码必须带引号写进 config，否则纯数字密码（如默认 16 个 0）会被 YAML 当成数字解析，类型就错了；值里的单引号按 YAML 规矩双写转义
+  local v="$1"; v="${v//\'/\'\'}"; printf "'%s'" "$v"
+}
+
+hy2_config_structure_ok() { # hy2_config_structure_ok <文件> [期望混淆 0/1]：YAML 结构自检——auth.password 必须嵌在 auth 段下、顶层不许有裸 password 键、期望混淆时 obfs.salamander.password 必须存在。validate_yaml 只验语法验不出层级错位（密码跑到顶层照样是合法 YAML、服务照样能启动，但实际没密码），所以写配置后多这一道结构闸。python3/yaml 不可用时跳过（返回 0），不拦正常安装。
+  local f="$1" want_obfs="${2:-0}"
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$f" "$want_obfs" <<'HY2PYEOF'
+import sys
+try:
+    import yaml
+except Exception:
+    sys.exit(0)
+try:
+    c = yaml.safe_load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+if not isinstance(c, dict):
+    sys.exit(1)
+if 'password' in c:
+    sys.exit(1)
+auth = c.get('auth') or {}
+if not auth.get('password'):
+    sys.exit(1)
+if sys.argv[2] == '1':
+    ob = (c.get('obfs') or {}).get('salamander') or {}
+    if not ob.get('password'):
+        sys.exit(1)
+sys.exit(0)
+HY2PYEOF
+}
+
 hy2_obfs_apply() { # hy2_obfs_apply <on|off> [混淆密码]：备份 -> 改 obfs 段 -> 校验 -> 原子写 -> 重启
-  local mode="$1" pw="${2:-}" tmp bak
+  local mode="$1" pw="${2:-}" tmp bak want_obfs=0
+  [[ "$mode" = "on" ]] && want_obfs=1
   if [[ "$DRY_RUN" = "1" ]]; then
     if [[ "$mode" = "on" ]]; then info "[干跑] 备份 $HY2_CONFIG，写入 obfs 段（type: salamander），校验后 systemctl restart $HY2_SERVICE"
     else info "[干跑] 备份 $HY2_CONFIG，删除 obfs 段，校验后 systemctl restart $HY2_SERVICE"; fi
@@ -323,9 +357,10 @@ hy2_obfs_apply() { # hy2_obfs_apply <on|off> [混淆密码]：备份 -> 改 obfs
   tmp="$(mktemp)"
   hy2_obfs_strip "$HY2_CONFIG" > "$tmp"
   if [[ "$mode" = "on" ]]; then
-    { echo "obfs:"; echo "  type: salamander"; echo "  salamander:"; echo "    password: $pw"; } >> "$tmp"
+    { echo "obfs:"; echo "  type: salamander"; echo "  salamander:"; echo "    password: $(hy2_yaml_sq "$pw")"; } >> "$tmp"
   fi
   validate_yaml "$tmp" || { error "改完的配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
+  hy2_config_structure_ok "$tmp" "$want_obfs" || { error "改完的配置结构自检没过（auth/obfs 密码层级不对），原配置没动。"; rm -f "$tmp"; return 1; }
   atomic_write "$HY2_CONFIG" "$tmp"; rm -f "$tmp"
   if systemctl restart "$HY2_SERVICE" 2>/dev/null && systemctl is-active --quiet "$HY2_SERVICE"; then
     info "Hysteria2 已重启，新配置生效。"
@@ -416,6 +451,7 @@ hy2_masquerade_apply() { # hy2_masquerade_apply <伪装站地址>：备份 -> �
   ' "$HY2_CONFIG" > "$tmp"
   grep -qF "url: $newurl" "$tmp" || { error "没在配置的 masquerade 段里找到 url 行，原配置没动。"; rm -f "$tmp"; return 1; }
   validate_yaml "$tmp" || { error "改完的配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
+  hy2_config_structure_ok "$tmp" 0 || { error "改完的配置结构自检没过（auth 密码层级不对），原配置没动。"; rm -f "$tmp"; return 1; }
   atomic_write "$HY2_CONFIG" "$tmp"; rm -f "$tmp"
   if systemctl restart "$HY2_SERVICE" 2>/dev/null && systemctl is-active --quiet "$HY2_SERVICE"; then
     info "Hysteria2 已重启，新配置生效。"
