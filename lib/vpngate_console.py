@@ -40,6 +40,7 @@
 #   VPNGATE_TOOLS_DIR    vps-tools 整包目录（默认本文件上两级）
 #   VPNGATE_SHELL_CMD    测试桩：设了就用 "$VPNGATE_SHELL_CMD <函数名> <参数>"
 #                        代替真脚本调用（生产环境不许设）
+import calendar
 import hashlib
 import hmac
 import json
@@ -198,7 +199,22 @@ def esc(s):
 
 
 def now_str(ts=None):
+    # 只许用于写日志文件（events.log / console-security.log 的行首时间戳，
+    # 与守护进程、脚本侧共用的文件格式）；页面展示时间一律走 epoch +
+    # 前端浏览器时区渲染（data-ts），不许拿本函数预格式化上屏。
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts or time.time()))
+
+
+def log_time_to_epoch(s):
+    """日志行首字符串时间 -> epoch。口径（2026-12-09 用户定）：文本日志
+    （vpngate.log / events.log）的字符串时间戳一律按 UTC 解释——三个写
+    入方（守护进程 log()、控制台 append_event、脚本侧 date）写的都是
+    部署机本地时间、部署机时区为 UTC。解析失败返回 None（展示侧回落
+    原字符串，不炸）。"""
+    try:
+        return calendar.timegm(time.strptime(s, "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, OverflowError):
+        return None
 
 
 # --- 账号（密码只存哈希，带盐；must_change 首次登录强制改密） ---
@@ -347,13 +363,15 @@ def read_events():
     for line in lines[-2000:]:
         m = _TS_RE.match(line)
         if m:
-            events.append({"time": m.group(1), "cls": classify_daemon(m.group(2)),
+            events.append({"time": m.group(1), "ts": log_time_to_epoch(m.group(1)),
+                           "cls": classify_daemon(m.group(2)),
                            "text": m.group(2)})
     elines = _read_tail_lines(EVENTS_PATH, 65536) or []
     for line in elines[-500:]:
         m = _TS_RE.match(line)
         if m:
-            events.append({"time": m.group(1), "cls": "apply", "text": m.group(2)})
+            events.append({"time": m.group(1), "ts": log_time_to_epoch(m.group(1)),
+                           "cls": "apply", "text": m.group(2)})
     events.sort(key=lambda e: e["time"], reverse=True)
     return events
 
@@ -609,6 +627,18 @@ return '<span class="badge err">无响应</span>';}
 function clearErr(id){var e=document.getElementById(id);if(e){e.textContent='';}}
 function clearAllErrs(){var es=document.querySelectorAll('.ferr');
 for(var i=0;i<es.length;i++){es[i].textContent='';}}
+function fmtTs(sec){if(!sec||sec<=0)return '—';var d=new Date(sec*1000);
+function p(n){return (n<10?'0':'')+n;}
+return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '
++p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
+function fmtTsMd(sec){if(!sec||sec<=0)return '—';var d=new Date(sec*1000);
+function p(n){return (n<10?'0':'')+n;}
+return p(d.getMonth()+1)+'-'+p(d.getDate())+' '
++p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
+function hydrateTs(){var es=document.querySelectorAll('[data-ts]');
+for(var i=0;i<es.length;i++){var sec=parseInt(es[i].getAttribute('data-ts'),10);
+if(sec>0){es[i].textContent=(es[i].getAttribute('data-tsfmt')==='md')?fmtTsMd(sec):fmtTs(sec);}}}
+document.addEventListener('DOMContentLoaded',hydrateTs);
 function pollBadge(){fetch('/api/status').then(function(r){return r.json();}).then(function(j){
 clearAllErrs();
 var b=document.getElementById('top-badge');if(!b)return;
@@ -717,10 +747,17 @@ def _event_rows(events, limit):
     rows = []
     for e in events[:limit]:
         cls, label = EVENT_BADGE.get(e["cls"], ("", "信息"))
+        if e.get("ts"):
+            # 时间走 epoch 下发、前端按浏览器时区渲染（短格式，同旧版
+            # 去年份的版式）；原字符串不再裸显上屏。
+            tspan = ('<span class="mono small mut nw" data-ts="%d" '
+                     'data-tsfmt="md">—</span>' % e["ts"])
+        else:
+            tspan = ('<span class="mono small mut nw">%s</span>'
+                     % esc(e["time"][5:]))
         rows.append(
-            '<li><span class="mono small mut nw">%s</span>'
-            '<span class="badge %s">%s</span><span>%s</span></li>'
-            % (esc(e["time"][5:]), cls, label, esc(e["text"])))
+            '<li>%s<span class="badge %s">%s</span><span>%s</span></li>'
+            % (tspan, cls, label, esc(e["text"])))
     return '<ul class="ev">%s</ul>' % "".join(rows)
 
 
@@ -736,17 +773,21 @@ def overview_body(status, stale, settings):
     node = (status or {}).get("current_node") or {}
     exit_ = (status or {}).get("exit") or {}
     upd = (status or {}).get("updated_at")
-    upd_txt = now_str(upd) if isinstance(upd, (int, float)) else "—"
+    # 状态更新时间走 epoch 下发（data-ts），前端按访问者浏览器时区渲染；
+    # 不再由服务端按服务器时区预格式化（部署机 UTC 会让 +8 用户误读）。
+    upd_html = ('<span class="mono small nw" id="ov-updated" data-ts="%d">—</span>'
+                % int(upd)) if isinstance(upd, (int, float)) else \
+        '<span class="mono small nw">—</span>'
     node_txt = "—"
     if node:
         node_txt = "%s（评分 %s）" % (node.get("hostname", "?"), node.get("score", "—"))
     state_card = """
 <div class="card"><h2>网关状态 <span id="ov-state">%s</span></h2>
 <div class="rowline"><span class="sec">当前节点</span><span class="mono" id="ov-node">%s</span></div>
-<div class="rowline"><span class="sec">状态更新时间</span><span class="mono small nw">%s</span></div>
+<div class="rowline"><span class="sec">状态更新时间</span>%s</div>
 %s</div>""" % (
         _badge_html(state, country_name(exit_.get("country_code")) if exit_ else ""),
-        esc(node_txt), esc(upd_txt),
+        esc(node_txt), upd_html,
         '<a class="btn lv3" href="/control">去控制页启用</a>' if state == "disabled" else "")
     if exit_:
         res = ('<span class="badge ok">住宅 IP</span>' if exit_.get("residential")
@@ -769,7 +810,10 @@ def overview_body(status, stale, settings):
 window.onStatus=function(j){var s=document.getElementById('ov-state');
 if(s){s.innerHTML=badgeHTML(j.daemon_down?'none':j.state,j.exit_country_name);}
 var ip=document.getElementById('ov-exit-ip');
-if(ip&&j.exit){ip.textContent=j.exit.ip;}};
+if(ip&&j.exit){ip.textContent=j.exit.ip;}
+var ut=document.getElementById('ov-updated');
+if(ut&&j.updated_at){ut.setAttribute('data-ts',j.updated_at);
+ut.textContent=fmtTs(j.updated_at);}};
 </script>""")
     return "".join(parts)
 
@@ -818,18 +862,24 @@ def nodes_body(status, stale, settings):
     next_ref = (status or {}).get("pool_next_refresh_at")
     ref_seed = (int(refreshed)
                 if isinstance(refreshed, (int, float)) and refreshed > 0 else 0)
-    ref_txt = now_str(refreshed) if ref_seed else "—"
-    next_txt = (now_str(next_ref)
-                if isinstance(next_ref, (int, float)) and next_ref > 0 else "—")
+    # 更新于/下次同样走 epoch 下发（data-ts）+ 前端浏览器时区渲染，与
+    # 轮询 fmtTs 同口径；服务端不再预格式化（旧版首屏 UTC、轮询后跳
+    # 本地时间，前后不一致）。
+    ref_span = ('<span class="mono" id="pool-refreshed" data-ts="%d">—</span>'
+                % ref_seed) if ref_seed else \
+        '<span class="mono" id="pool-refreshed">—</span>'
+    next_span = ('<span class="mono" id="pool-next" data-ts="%d">—</span>'
+                 % int(next_ref)) if isinstance(next_ref, (int, float)) \
+        and next_ref > 0 else '<span class="mono" id="pool-next">—</span>'
     # 刷新行：更新于 / 下次 上下两行、标签固定宽（3em）、两个时间
     # 纵向对齐，不再前后串成一行（用户 2026-12-09 定）。
     refresh_row = """
-<div class="rowline"><span class="sec"><span class="ref-line"><span class="ref-lab">更新于</span> <span class="mono" id="pool-refreshed">%s</span></span>
-<span class="ref-line"><span class="ref-lab">下次</span> <span class="mono" id="pool-next">%s</span></span></span>
+<div class="rowline"><span class="sec"><span class="ref-line"><span class="ref-lab">更新于</span> %s</span>
+<span class="ref-line"><span class="ref-lab">下次</span> %s</span></span>
 <button class="btn lv2" id="pool-refresh-btn" type="button"
 style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新</button>
 <span class="ferr" id="pool-err" style="margin-top:0"></span></div>""" % (
-        esc(ref_txt), esc(next_txt))
+        ref_span, next_span)
     ranking = (status or {}).get("pool_ranking")
     rank_html = ""
     if isinstance(ranking, list) and ranking:
@@ -903,13 +953,11 @@ style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新<
     parts.append("""<script>
 window.onStatus=function(j){
 var rt=document.getElementById('pool-refreshed');
-if(rt&&j.pool_refreshed_at){rt.textContent=fmtTs(j.pool_refreshed_at);}
+if(rt&&j.pool_refreshed_at){rt.setAttribute('data-ts',j.pool_refreshed_at);
+rt.textContent=fmtTs(j.pool_refreshed_at);}
 var nt=document.getElementById('pool-next');
-if(nt&&j.pool_next_refresh_at){nt.textContent=fmtTs(j.pool_next_refresh_at);}};
-function fmtTs(sec){if(!sec||sec<=0)return '—';var d=new Date(sec*1000);
-function p(n){return (n<10?'0':'')+n;}
-return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '
-+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
+if(nt&&j.pool_next_refresh_at){nt.setAttribute('data-ts',j.pool_next_refresh_at);
+nt.textContent=fmtTs(j.pool_next_refresh_at);}};
 var poolRefreshedAt=%d, poolWatch=null;
 try{var doneTotal=sessionStorage.getItem('pool-refresh-done');
 if(doneTotal!==null){sessionStorage.removeItem('pool-refresh-done');
@@ -1045,8 +1093,12 @@ def control_body(settings, status):
     en = settings["enabled"]
     scam = scamalytics_state()
     if scam:
-        scam_status = "已设置（用户名 %s · 设置于 %s）" % (
-            scam["masked_user"] or "—", now_str(scam["mtime"]))
+        # 设置时间走 epoch 下发（data-ts）+ 前端浏览器时区渲染；本行
+        # 因此改为拼 HTML（用户名单独 esc，不再整行 esc 后塞字符串）。
+        scam_status = ('已设置（用户名 %s · 设置于 '
+                       '<span data-ts="%d">—</span>）'
+                       % (esc(scam["masked_user"] or "—"),
+                          int(scam["mtime"])))
         scam_clear = ('<button class="btn lv2" id="scam-clear" '
                       'type="button">清除</button>')
     else:
@@ -1092,7 +1144,7 @@ if(x.j.ok){toast('已清除，功能回到休眠');
 setTimeout(function(){location.reload();},600);}
 else{document.getElementById('scam-err').textContent=x.j.error||'清除失败';}});});});}
 </script>
-""" % (esc(scam_status), scam_clear)
+""" % (scam_status, scam_clear)
     # 卡片顺序：出口国家第一（用户 2026-12-09 定），其余相对顺序不变。
     return """
 <div class="card"><h2>出口国家</h2>
@@ -1390,6 +1442,7 @@ class Handler(BaseHTTPRequestHandler):
                     "exit": (status or {}).get("exit"),
                     "exit_country_name": country_name(ex.get("country_code")),
                     "current_node": (status or {}).get("current_node"),
+                    "updated_at": (status or {}).get("updated_at"),
                     "pool_total": (status or {}).get("pool_total"),
                     "pool_refreshed_at": (status or {}).get("pool_refreshed_at"),
                     "pool_next_refresh_at":

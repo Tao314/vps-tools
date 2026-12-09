@@ -2160,6 +2160,51 @@ check "国家 Chip：不超过 12 个不折叠、概览行带总数与国家数�
 check "国家 Chip：超过 12 个折叠并带展开全部（+N）（渲染）" "grep -q CHIP_FOLD_OK /tmp/vps-tools-chips.out"
 check "计数口径：Chip 与可用总数按 ranking 行数（residential 不一致时以 ranking 为准）" "grep -q RANK_CALIBER_OK /tmp/vps-tools-chips.out"
 check "计数口径：控制页国家选项可用数同按 ranking 行数" "grep -q RANK_CALIBER_CONTROL_OK /tmp/vps-tools-chips.out"
+check "时间显示走 epoch+前端浏览器时区渲染（fmtTs/hydrateTs/data-ts/UTC 换算齐全）" "grep -q 'function fmtTs' lib/vpngate_console.py && grep -q 'function hydrateTs' lib/vpngate_console.py && grep -q 'data-ts' lib/vpngate_console.py && grep -q 'def log_time_to_epoch' lib/vpngate_console.py"
+check "页面不再用 now_str 预格式化上屏（now_str 只许写日志文件）" "! grep -q 'now_str(upd)' lib/vpngate_console.py && ! grep -q 'now_str(refreshed)' lib/vpngate_console.py && ! grep -q 'now_str(next_ref)' lib/vpngate_console.py && ! grep -q 'now_str(scam' lib/vpngate_console.py"
+check "/api/status 下发 updated_at epoch（总览状态更新时间轮询同口径）" "grep -q '\"updated_at\": (status or {}).get(\"updated_at\")' lib/vpngate_console.py"
+( python3 - <<'PYEOF'
+import calendar, importlib.util, os
+os.environ["VPNGATE_DIR"] = "/tmp/vps-tools-tscal"
+os.makedirs("/tmp/vps-tools-tscal", exist_ok=True)
+spec = importlib.util.spec_from_file_location("vpngate_console", "lib/vpngate_console.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+EPOCH = calendar.timegm((2026, 12, 9, 9, 21, 10, 0, 0, 0))
+if m.log_time_to_epoch("2026-12-09 09:21:10") == EPOCH: print("TS_UTC_OK")
+if m.log_time_to_epoch("not-a-time") is None: print("TS_BAD_OK")
+with open(os.path.join(m.DATA_DIR, "vpngate.log"), "w", encoding="utf-8") as f:
+    f.write("2026-12-09 09:21:10 隧道已建立：node-x（JP）\n")
+with open(os.path.join(m.DATA_DIR, "events.log"), "w", encoding="utf-8") as f:
+    f.write("2026-12-09 09:22:10 出口国家已设为 JP\n")
+evs = m.read_events()
+if evs and len(evs) == 2 and evs[0]["ts"] == EPOCH + 60 \
+        and evs[1]["ts"] == EPOCH: print("EV_EPOCH_OK")
+rows = m._event_rows(evs, 200)
+if 'data-ts="%d"' % EPOCH in rows and 'data-tsfmt="md"' in rows \
+        and "12-09 09:21:10" not in rows: print("EV_RENDER_OK")
+h = m.overview_body({'updated_at': 1700000000, 'state': 'up'}, False, {})
+if 'id="ov-updated" data-ts="1700000000"' in h \
+        and "2023-11-14 22:13:20" not in h: print("OV_TS_OK")
+st = {'state': 'up', 'country_pref': 'JP', 'pool_total': 90,
+      'pool_refreshed_at': 1700000000, 'pool_next_refresh_at': 1700000900,
+      'pool_ranking': []}
+h = m.nodes_body(st, False, {'country': 'JP'})
+if 'id="pool-refreshed" data-ts="1700000000"' in h \
+        and 'id="pool-next" data-ts="1700000900"' in h: print("NODE_TS_OK")
+with open(m.SCAMALYTICS_KEY_PATH, "w", encoding="utf-8") as f:
+    f.write("someuser\nsecretkey\n")
+os.utime(m.SCAMALYTICS_KEY_PATH, (1700000000, 1700000000))
+h = m.control_body({'country': 'JP', 'route_all': False, 'enabled': True,
+                    'port': 17928}, {'pool_ranking': []})
+if 'data-ts="1700000000"' in h and "设置于 2023-11-14" not in h: print("SCAM_TS_OK")
+PYEOF
+) >/tmp/vps-tools-tscal.out 2>&1
+check "日志字符串时间按 UTC 换算 epoch（非法字符串回落 None）" "grep -q TS_UTC_OK /tmp/vps-tools-tscal.out && grep -q TS_BAD_OK /tmp/vps-tools-tscal.out"
+check "日志页事件：守护日志与 events.log 两源都带 epoch 且倒序" "grep -q EV_EPOCH_OK /tmp/vps-tools-tscal.out"
+check "日志页事件行输出 data-ts epoch（原字符串不裸显）" "grep -q EV_RENDER_OK /tmp/vps-tools-tscal.out"
+check "总览状态更新时间输出 data-ts epoch（无服务端预格式化串）" "grep -q OV_TS_OK /tmp/vps-tools-tscal.out"
+check "节点页更新于/下次输出 data-ts epoch" "grep -q NODE_TS_OK /tmp/vps-tools-tscal.out"
+check "Scamalytics 设置时间输出 data-ts epoch" "grep -q SCAM_TS_OK /tmp/vps-tools-tscal.out"
 ( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-console-sh
   rm -rf /tmp/vps-tools-console-sh
   source lib/core.sh; source lib/vpngate.sh
@@ -2230,6 +2275,9 @@ if phase == "stub":
     assert st == 302 and hd.get("Location", "").endswith("/"); print("S_CHANGE_OK")
     st, _, body = req(op, "GET", base + "/")
     assert st == 200 and "203.0.113.9" in body and "住宅 IP" in body; print("S_OVERVIEW")
+    assert re.search(r'id="ov-updated" data-ts="\d+"', body); print("S_OVERVIEW_TS")
+    _st2, _, _body2 = req(op, "GET", base + "/api/status")
+    assert json.loads(_body2).get("updated_at"); print("S_API_UPDATED")
     assert '<h2>网关状态 <span id="ov-state">' in body; print("S_STATE_BADGE_INLINE")
     assert '节点池' not in body and 'class="rank"' not in body; print("S_OVERVIEW_NO_POOL")
     assert '最近事件' not in body and '最近一次漂移' not in body; print("S_OVERVIEW_NO_EVENTS")
@@ -2249,6 +2297,8 @@ if phase == "stub":
     assert json.loads(body)["ok"] is True; print("S_ENABLED")
     st, _, body = req(op, "GET", base + "/nodes")
     assert "更新于" in body and "下次" in body and "立即刷新" in body; print("S_POOL_TIMES")
+    assert re.search(r'id="pool-refreshed" data-ts="\d+"', body) \
+        and re.search(r'id="pool-next" data-ts="\d+"', body); print("S_NODE_TS")
     assert 'class="ref-line"' in body and 'class="ref-lab"' in body; print("S_REF_LINES")
     assert 'id="pool-err"' in body; print("S_ERR_POOL_SLOT")
     assert "198.51.100.21" in body and "清洁度" in body and "干净" in body and "中等" in body; print("S_RANK_TABLE")
@@ -2287,6 +2337,10 @@ if phase == "stub":
         and "clearErr('country-err')" in body; print("S_ERR_CLEAR_ON_OK")
     st, _, body = req(op, "GET", base + "/logs")
     assert "隧道已建立" in body and "拉节点失败" in body; print("S_LOGS_ALL")
+    # 日志字符串时间（fixture 首行 2026-12-09 10:00:01）按 UTC 换算成
+    # epoch=1796810401 下发供前端换算，原字符串不许裸显。
+    assert 'data-ts="1796810401"' in body and 'data-tsfmt="md"' in body \
+        and "12-09 10:00:01" not in body; print("S_LOG_TS_EPOCH")
     st, _, body = req(op, "GET", base + "/logs?class=error")
     assert "拉节点失败" in body and "隧道已建立" not in body; print("S_LOGS_ERROR")
     st, _, body = req(op, "GET", base + "/logs?class=switch")
@@ -2456,7 +2510,7 @@ json.dump(st, open('data/status.json', 'w'))"
   python3 /tmp/vpngate-console-driver.py stub http://127.0.0.1:18793
   kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
 ) >/tmp/vps-tools-console-a.out 2>&1
-for m in S_UNAUTH_PAGE S_UNAUTH_API S_LOGIN_WRONG S_MUST_REDIRECT S_MUST_BLOCK_PAGE S_MUST_BLOCK_API S_CHANGE_SHORT S_CHANGE_MISMATCH S_CHANGE_OK S_OVERVIEW S_STATE_BADGE_INLINE S_OVERVIEW_NO_POOL S_OVERVIEW_NO_EVENTS S_TABS_ORDER S_CSRF_PRESENT S_CSRF_REJECT S_ROUTE_ON S_ROUTE_OFF S_COUNTRY S_ENABLED S_POOL_TIMES S_REF_LINES S_ERR_POOL_SLOT S_RANK_TABLE S_RANK_WRAP S_RANK_CURRENT S_RANK_COLS S_RANK_MEASURED S_CHIP_UI S_CHIP_COUNTS S_CHIP_ORDER S_CHIP_CURRENT S_CHIP_FILTER_JS S_CHIP_NO_OLD S_CHIP_OVERVIEW S_POOL_OVERVIEW_COPY S_RANK_EXT S_SORT_UI S_SORT_NOTE S_REFRESH_POST S_SWITCH_OK S_SWITCH_REJECT S_CONTROL_PORT S_CONTROL_ORDER S_COUNTRY_CANCEL_RESET S_COUNTRY_POLL_GUARD S_ERR_ROUTE_IN_ROW S_ERR_ENABLED_IN_ROW S_ERR_COUNTRY_SLOT S_ERR_AUTOCLEAR S_ERR_CLEAR_ON_OK S_LOGS_ALL S_LOGS_ERROR S_LOGS_SWITCH S_LOGS_APPLY S_LOGOUT S_OLD_PW_DEAD S_NEW_PW_OK DRIVER_STUB_DONE; do
+for m in S_UNAUTH_PAGE S_UNAUTH_API S_LOGIN_WRONG S_MUST_REDIRECT S_MUST_BLOCK_PAGE S_MUST_BLOCK_API S_CHANGE_SHORT S_CHANGE_MISMATCH S_CHANGE_OK S_OVERVIEW S_OVERVIEW_TS S_API_UPDATED S_STATE_BADGE_INLINE S_OVERVIEW_NO_POOL S_OVERVIEW_NO_EVENTS S_TABS_ORDER S_CSRF_PRESENT S_CSRF_REJECT S_ROUTE_ON S_ROUTE_OFF S_COUNTRY S_ENABLED S_POOL_TIMES S_NODE_TS S_REF_LINES S_ERR_POOL_SLOT S_RANK_TABLE S_RANK_WRAP S_RANK_CURRENT S_RANK_COLS S_RANK_MEASURED S_CHIP_UI S_CHIP_COUNTS S_CHIP_ORDER S_CHIP_CURRENT S_CHIP_FILTER_JS S_CHIP_NO_OLD S_CHIP_OVERVIEW S_POOL_OVERVIEW_COPY S_RANK_EXT S_SORT_UI S_SORT_NOTE S_REFRESH_POST S_SWITCH_OK S_SWITCH_REJECT S_CONTROL_PORT S_CONTROL_ORDER S_COUNTRY_CANCEL_RESET S_COUNTRY_POLL_GUARD S_ERR_ROUTE_IN_ROW S_ERR_ENABLED_IN_ROW S_ERR_COUNTRY_SLOT S_ERR_AUTOCLEAR S_ERR_CLEAR_ON_OK S_LOGS_ALL S_LOG_TS_EPOCH S_LOGS_ERROR S_LOGS_SWITCH S_LOGS_APPLY S_LOGOUT S_OLD_PW_DEAD S_NEW_PW_OK DRIVER_STUB_DONE; do
   check "控制台桩验 $m" "grep -q '^$m\$' /tmp/vps-tools-console-a.out"
 done
 check "控制台点刷新确实写出 refresh.request 信号文件" "test -f /tmp/vps-tools-console-a/data/refresh.request"
