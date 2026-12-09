@@ -14,7 +14,10 @@
 #      route-nopull（不许节点接管本机默认路由）+ auth-nocache。
 #   3. SOCKS5 只绑 127.0.0.1，不开放任何其他入站网络面。
 #   4. 日志只写本机文件；对外联系只有 VPNGate API 与 ip-api（查公开节点 IP
-#      的类型，只发节点 IP、不发本机任何信息）这两个功能必需项。
+#      的类型，只发节点 IP、不发本机任何信息）这两个功能必需项；配置了
+#      Scamalytics Key 时再加第三个：Scamalytics 欺诈分 API（只走 HTTPS
+#      验签、只发候选节点 IP；Key 只从数据目录 scamalytics.key 热读，
+#      绝不进日志/status/控制台）。
 #
 # 设置/状态文件（第二步控制台、脚本菜单共用同一套格式，改这里必须同步）：
 #   settings.json：{"country": "JP", "port": 17928, "enabled": true}
@@ -25,10 +28,38 @@
 #     "exit": {"ip","country_code","country","isp","residential"} 或 null,
 #     "pool_total": 全部节点数,
 #     "pool_residential_by_country": {"JP": 12, ...},
+#     "pool_refreshed_at": 上次候选池刷新完成时间（秒，未刷新过为 0）,
+#     "pool_next_refresh_at": 按刷新间隔推算的下次刷新时间（秒，未刷新过为 0）,
+#     "pool_ranking": 扁平榜单（全部国家一张表）：偏好国家在前、其余按
+#       国家码序，国家内按本地实测延迟升序；每国上限 20、总量上限 100。
+#       条目 {rank, hostname, ip, country_code, isp, score, speed, clean,
+#       tier, latency_ms, loss_pct[, current][, ext_fraud, ext_clean]}：
+#       score/speed 为 VPNGate 官方分/官方标称带宽（bps，非本地实测），
+#       latency_ms/loss_pct 为本地实测（ICMP ping 10 次平均，ICMP 不通
+#       回退 TCP 连 OpenVPN 端口计时），current 标记当前出口节点；
+#       ext_fraud/ext_clean 仅在配置了 Scamalytics Key 时出现（欺诈分
+#       0-100 与其清洁分 = 100 - fraud，查不到/失败为 null），未配置时
+#       条目不带这两个键（与未接 Scamalytics 前逐字节一致）,
 #     "last_switch_at": 秒}
+#   refresh.request：控制台 -> 守护进程的一次性信号文件（空文件），出现在
+#     数据目录即触发一次手动刷新（走定时刷新同一条路径），处理完删除。
+#   switch.request：控制台 -> 守护进程的一次性信号文件（内容 = 目标节点
+#     IP 一行），出现在数据目录即触发一次手动切换（handle_switch_request），
+#     处理完删除。手动节点驻留：不改 country_pref，健康检查对驻留节点
+#     豁免「出口国家须等于偏好」一条（其余失败口径不变）；节点被记坏
+#     名单、国家偏好变更或手动切换失败回落后驻留自动解除。
+#   bad_nodes.json：隧道级假活坏名单 {ip: {"ts": 秒, "reason": str}}，
+#     冷却 30 分钟，冷却期内不进候选池，到期自动释放。
+#   scamalytics.key：Scamalytics 凭据（0600，两行纯文本：第 1 行用户名、
+#     第 2 行 API Key），管理菜单写入，守护进程每轮刷新热读；文件缺失/
+#     不完整 = 功能关闭。绝不进 state/settings.json/仓库。
+#   scamalytics_cache.json：欺诈分缓存 {ip: {"fraud_score": int,
+#     "risk": str, "checked_at": 秒}}，TTL 7 天；每轮刷新新查上限 10 个
+#     IP（免费档 5000/月，宁慢勿爆）。
 import base64
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -37,13 +68,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 # --- 可调常量 ---
 API_URL = "https://www.vpngate.net/api/iphone/"
 IP_API_BATCH_URL = "http://ip-api.com/batch"  # 免费版只有 http；只查公开节点 IP，不发本机信息
 # batch 必须显式点名 fields：默认字段集不含 proxy/hosting，缺了这两项住宅判定永远落空
-IP_API_FIELDS = "status,query,country,countryCode,isp,org,as,mobile,proxy,hosting"
+IP_API_FIELDS = "status,query,country,countryCode,isp,org,as,asname,mobile,proxy,hosting"
 IP_API_JSON_URL = "http://ip-api.com/json/"
 DEFAULT_COUNTRY = "JP"
 DEFAULT_PORT = 17928
@@ -57,6 +89,27 @@ PRESCREEN_TIMEOUT = 3            # TCP 粗筛单节点超时（秒）
 PRESCREEN_WORKERS = 24           # TCP 粗筛并发
 SOCKS_CONNECT_TIMEOUT = 15       # SOCKS 出站连接超时（秒）
 SO_BINDTODEVICE = 25             # Linux socket 选项：出站绑指定网卡（tun 设备）
+# --- 本地实测探活（每次池刷新对住宅候选全量执行） ---
+PING_COUNT = 10                  # 每节点 ICMP 次数，延迟取 10 次平均
+PING_INTERVAL = "0.2"            # ping 发包间隔（秒，-i 参数）
+PING_REPLY_WAIT = "1"            # ping 单包等待上限（秒，-W 参数）
+PING_NODE_TIMEOUT = 10           # 单节点 ping 子进程总超时（秒）
+PROBE_WORKERS = 10               # 探活并发（线程池）
+TCP_PROBE_ATTEMPTS = 3           # ICMP 不通时 TCP 回退连接次数
+TCP_PROBE_TIMEOUT = 2            # TCP 回退单次连接超时（秒）
+BAD_NODE_COOLDOWN = 1800         # 隧道级假活坏名单冷却（秒，30 分钟）
+RANK_PER_COUNTRY = 20            # 榜单每国上限（防 status 膨胀）
+RANK_TOTAL = 100                 # 榜单总量上限
+# --- Scamalytics 外部欺诈分（可选，配了 Key 才开；口径见文件头） ---
+# 端点格式按官方实现指南 v3.1.3：GET https://api11.scamalytics.com/v3/
+# <username>?key=<key>&ip=<ip>（美国节点；欧洲账号把域名换 api12），
+# 响应 JSON 的 scamalytics 子对象含 scamalytics_score（int 0-100）与
+# scamalytics_risk。部署时须用真 Key 实测一次响应格式，不符以真响应为准。
+SCAMALYTICS_API_BASE = "https://api11.scamalytics.com/v3/"
+SCAMALYTICS_CACHE_TTL = 7 * 24 * 3600  # 欺诈分缓存 7 天
+SCAMALYTICS_MAX_NEW_PER_REFRESH = 10   # 每轮刷新新查上限（防爆免费配额）
+SCAMALYTICS_TIMEOUT = 5                # 单查超时（秒，短超时 fail-open）
+SCAMALYTICS_FRAUD_FILTER = 50          # 新鲜外部分 fraud >= 此值按高风险过滤
 
 BASE_DIR = os.environ.get("VPNGATE_DIR", "/opt/vps-tools/vpngate")
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
@@ -65,6 +118,11 @@ NODES_CACHE_PATH = os.path.join(BASE_DIR, "nodes-cache.json")
 TYPE_CACHE_PATH = os.path.join(BASE_DIR, "ip-types.json")
 RUN_OVPN_PATH = os.path.join(BASE_DIR, "current.ovpn")
 LOG_PATH = os.path.join(BASE_DIR, "vpngate.log")
+REFRESH_REQUEST_PATH = os.path.join(BASE_DIR, "refresh.request")
+SWITCH_REQUEST_PATH = os.path.join(BASE_DIR, "switch.request")
+BAD_NODES_PATH = os.path.join(BASE_DIR, "bad_nodes.json")
+SCAMALYTICS_KEY_PATH = os.path.join(BASE_DIR, "scamalytics.key")
+SCAMALYTICS_CACHE_PATH = os.path.join(BASE_DIR, "scamalytics_cache.json")
 
 _log_lock = threading.Lock()
 
@@ -123,6 +181,10 @@ def parse_vpngate_csv(text):
         except ValueError:
             score = 0
         try:
+            ping = int(parts[3])
+        except ValueError:
+            ping = None  # API 给不出延迟时是「-」之类，存 None，榜单里就不带
+        try:
             speed = int(parts[4])
         except ValueError:
             speed = 0
@@ -130,6 +192,7 @@ def parse_vpngate_csv(text):
             "hostname": parts[0],
             "ip": parts[1],
             "score": score,
+            "ping": ping,
             "speed": speed,
             "country_long": parts[5],
             "country_code": parts[6].strip().upper(),
@@ -245,8 +308,72 @@ def is_residential(typeinfo):
     return typeinfo.get("proxy") is False and typeinfo.get("hosting") is False
 
 
+# --- 清洁度评分（多信号合成，口径仿 vpngate-clean-mihomo：clean = 100 - risk） ---
+# 信号只用 ip-api 已查到的数据（proxy/hosting/mobile/isp/org/as/asname）：
+#   proxy/hosting 为 True 各重扣 60（这两类在候选池里已被 is_residential 硬
+#   过滤掉，重扣主要对未过滤的全量节点与评分口径本身有意义）；
+#   isp/org/as/asname 任一命中机房/云/VPN/服务器类关键词扣 25（只扣一次）；
+#   mobile 为 True 加 10（运营商移动网络，最像真实住宅用户）。
+# 结果钳在 0-100；分档：>=80「干净」/ 50-79「中等」/ <50「高风险」。
+CLEAN_PENALTY_PROXY = 60
+CLEAN_PENALTY_HOSTING = 60
+CLEAN_PENALTY_KEYWORD = 25
+CLEAN_BONUS_MOBILE = 10
+CLEAN_TIER_CLEAN = 80
+CLEAN_TIER_MEDIUM = 50
+CLEAN_BAD_KEYWORDS = (
+    "hosting", "cloud", "vpn", "proxy", "datacenter", "data center",
+    "data centre", "vps", "server", "dedicated", "colocation",
+    "ovh", "digitalocean", "linode", "vultr", "hetzner", "leaseweb",
+    "choopa", "m247", "akamai", "amazon", "google", "microsoft",
+    "oracle", "alibaba", "tencent",
+)
+
+
+def clean_score(typeinfo):
+    """节点清洁度 0-100（纯函数，只看 ip-api 类型信息 dict）。
+    非 dict（查无信息）记 0 分——未知不冒充干净。"""
+    if not isinstance(typeinfo, dict):
+        return 0
+    score = 100
+    if typeinfo.get("proxy") is True:
+        score -= CLEAN_PENALTY_PROXY
+    if typeinfo.get("hosting") is True:
+        score -= CLEAN_PENALTY_HOSTING
+    text = " ".join(str(typeinfo.get(k) or "")
+                    for k in ("isp", "org", "asname", "as")).lower()
+    if any(k in text for k in CLEAN_BAD_KEYWORDS):
+        score -= CLEAN_PENALTY_KEYWORD
+    if typeinfo.get("mobile") is True:
+        score += CLEAN_BONUS_MOBILE
+    return max(0, min(100, score))
+
+
+def clean_tier(score):
+    """清洁分分档（阈值含下限）：>=80 干净 / 50-79 中等 / <50 高风险。"""
+    if score >= CLEAN_TIER_CLEAN:
+        return "干净"
+    if score >= CLEAN_TIER_MEDIUM:
+        return "中等"
+    return "高风险"
+
+
+def candidate_order(nodes, types):
+    """国家内统一排序（2026-12-09 新口径，取代清洁分优先）：本地实测延迟
+    latency_ms 升序 -> 清洁分降序 -> 官方 Score 降序；未实测（latency_ms
+    缺失/非法）的排最后。filter_nodes（守护进程在偏好国家内的实际选路
+    顺序）与 pool_ranking（控制台展示）共用这一处，展示即选路。"""
+    def key(n):
+        lat = n.get("latency_ms")
+        if not isinstance(lat, (int, float)) or isinstance(lat, bool):
+            lat = float("inf")
+        return (lat, -clean_score(types.get(n.get("ip", ""))),
+                -n.get("score", 0))
+    return sorted(nodes, key=key)
+
+
 def filter_nodes(nodes, types, country):
-    """筛住宅 + 国家（country 空 = 不限），按 Score、Speed 从高到低排序。
+    """筛住宅 + 国家（country 空 = 不限），按 candidate_order 排序。
     types: {ip: ip-api 类型 dict}。返回新列表，不改入参。"""
     out = []
     for n in nodes:
@@ -256,8 +383,7 @@ def filter_nodes(nodes, types, country):
         if country and n.get("country_code", "") != country:
             continue
         out.append(n)
-    out.sort(key=lambda n: (n.get("score", 0), n.get("speed", 0)), reverse=True)
-    return out
+    return candidate_order(out, types)
 
 
 def pool_by_country(nodes, types):
@@ -268,6 +394,241 @@ def pool_by_country(nodes, types):
             cc = n.get("country_code", "") or "??"
             counts[cc] = counts.get(cc, 0) + 1
     return counts
+
+
+def pool_ranking(pool, types, current_ip=None, pref_country=""):
+    """扁平榜单（全部国家一张表）：偏好国家在前、其余按国家码升序；
+    国家内按 candidate_order（实测延迟升序，与偏好国家内的实际选路
+    同一口径——偏好国家第一名即待选节点）。每国上限 RANK_PER_COUNTRY、
+    总量上限 RANK_TOTAL。每条 {rank, hostname, ip, country_code, isp,
+    score, speed, clean, tier, latency_ms, loss_pct}，当前出口节点带
+    current=True。score/speed 是 VPNGate 官方分/官方标称带宽（bps，
+    非本地实测）；latency_ms/loss_pct 是本地实测。节点带 ext_fraud 键
+    时（= 已接 Scamalytics）条目再加 ext_fraud/ext_clean 两键；未接时
+    不加（关闭态零变化）。外部分只作过滤与展示，不进排序键。条目格式
+    改这里必须同步控制台（lib/vpngate_console.py 总览节点池卡）。"""
+    groups = {}
+    for n in pool:
+        groups.setdefault(n.get("country_code", "") or "??", []).append(n)
+    pref = (pref_country or "").strip().upper()
+    out = []
+    for cc in sorted(groups, key=lambda c: (c != pref, c)):
+        for n in candidate_order(groups[cc], types)[:RANK_PER_COUNTRY]:
+            t = types.get(n.get("ip", "")) or {}
+            clean = clean_score(t)
+            e = {
+                "rank": len(out) + 1,
+                "hostname": n.get("hostname", ""),
+                "ip": n.get("ip", ""),
+                "country_code": n.get("country_code", ""),
+                "isp": t.get("isp") or t.get("org") or "",
+                "score": n.get("score", 0),
+                "speed": n.get("speed", 0),
+                "clean": clean,
+                "tier": clean_tier(clean),
+                "latency_ms": n.get("latency_ms"),
+                "loss_pct": n.get("loss_pct"),
+            }
+            if "ext_fraud" in n:
+                e["ext_fraud"] = n.get("ext_fraud")
+                e["ext_clean"] = n.get("ext_clean")
+            if current_ip and n.get("ip") == current_ip:
+                e["current"] = True
+            out.append(e)
+            if len(out) >= RANK_TOTAL:
+                return out
+    return out
+
+
+# --- 隧道级假活坏名单（bad_nodes.json，冷却 BAD_NODE_COOLDOWN 秒） ---
+def load_bad_nodes(path=BAD_NODES_PATH, now=None):
+    """读坏名单 -> {ip: {"ts","reason"}}；已过冷却期的条目读时即剔除
+    （到期自动释放）。文件缺失/损坏一律返回空 dict，绝不抛异常。"""
+    now = time.time() if now is None else now
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for ip, ent in data.items():
+        if (isinstance(ent, dict)
+                and isinstance(ent.get("ts"), (int, float))
+                and now - ent["ts"] < BAD_NODE_COOLDOWN):
+            out[ip] = {"ts": ent["ts"], "reason": str(ent.get("reason", ""))}
+    return out
+
+
+def save_bad_nodes(bad, path=BAD_NODES_PATH):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(bad, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def is_bad_node(bad, ip, now=None):
+    """ip 是否在坏名单冷却期内。"""
+    ent = (bad or {}).get(ip)
+    if not isinstance(ent, dict) or not isinstance(ent.get("ts"), (int, float)):
+        return False
+    now = time.time() if now is None else now
+    return now - ent["ts"] < BAD_NODE_COOLDOWN
+
+
+# --- Scamalytics 外部欺诈分（可选增强；无 Key 整体关闭、行为零变化） ---
+def load_scamalytics_credentials(path=None):
+    """热读 scamalytics.key -> (username, key)；文件缺失/行数不足/有空行
+    一律返回 None（功能关闭）。文件格式：两行纯文本，第 1 行用户名、
+    第 2 行 API Key（0600，管理菜单写入）。凭据绝不进日志——本函数与
+    调用方都不打印返回值。"""
+    path = SCAMALYTICS_KEY_PATH if path is None else path
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f.read().splitlines()]
+    except OSError:
+        return None
+    lines = [ln for ln in lines if ln]
+    if len(lines) < 2:
+        return None
+    return (lines[0], lines[1])
+
+
+def scamalytics_parse(data):
+    """解析 v3 响应 JSON -> {"fraud_score": int, "risk": str}；格式不符/
+    status 非 ok/分数越界一律 None（fail-open 的一半：查不到当没查）。
+    主路径按官方指南：data["scamalytics"]["scamalytics_score"/"_risk"]；
+    兼容顶层扁平 {"score": "6", "risk": "low"} 形状与字符串分数。"""
+    if not isinstance(data, dict):
+        return None
+    sub = data.get("scamalytics")
+    score = risk = None
+    if isinstance(sub, dict):
+        st = sub.get("status")
+        if st is not None and st != "ok":
+            return None
+        score = sub.get("scamalytics_score")
+        risk = sub.get("scamalytics_risk")
+    if score is None:
+        score = data.get("score")
+        risk = data.get("risk", risk)
+    if isinstance(score, bool):
+        return None
+    if isinstance(score, str):
+        score = score.strip()
+        if not score.isdigit():
+            return None
+        score = int(score)
+    if not isinstance(score, (int, float)):
+        return None
+    score = int(score)
+    if not 0 <= score <= 100:
+        return None
+    return {"fraud_score": score,
+            "risk": risk if isinstance(risk, str) else ""}
+
+
+def scamalytics_query(ip, creds, timeout=None):
+    """查一个 IP 的欺诈分（HTTPS 验签、短超时）；任何失败返回 None，
+    绝不抛异常、绝不阻塞太久（fail-open）。URL 含 Key，绝不写日志。"""
+    timeout = SCAMALYTICS_TIMEOUT if timeout is None else timeout
+    username, key = creds
+    url = (SCAMALYTICS_API_BASE
+           + urllib.parse.quote(username, safe="")
+           + "?" + urllib.parse.urlencode({"key": key, "ip": ip}))
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "vps-tools"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    return scamalytics_parse(data)
+
+
+def load_scamalytics_cache(path=None):
+    """读欺诈分缓存 -> {ip: {"fraud_score","risk","checked_at"}}；
+    文件缺失/损坏/条目非法一律丢弃对应条目，绝不抛异常。"""
+    path = SCAMALYTICS_CACHE_PATH if path is None else path
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for ip, ent in data.items():
+        if (isinstance(ent, dict)
+                and isinstance(ent.get("fraud_score"), int)
+                and not isinstance(ent.get("fraud_score"), bool)
+                and isinstance(ent.get("checked_at"), (int, float))):
+            out[ip] = {"fraud_score": ent["fraud_score"],
+                       "risk": str(ent.get("risk", "")),
+                       "checked_at": ent["checked_at"]}
+    return out
+
+
+def save_scamalytics_cache(cache, path=None):
+    path = SCAMALYTICS_CACHE_PATH if path is None else path
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def enrich_scamalytics(nodes, creds, cache, now=None, query_fn=None,
+                       cache_path=None):
+    """给榜单候选补查外部欺诈分，把 ext_fraud/ext_clean 写回节点 dict。
+    缓存新鲜（< TTL）的直接用、不耗配额；过期/未查的才真查，每轮新查
+    上限 SCAMALYTICS_MAX_NEW_PER_REFRESH（按尝试计，宁慢勿爆）；查询
+    失败/超预算一律置 null（fail-open，不阻塞刷新与选路）。有新结果时
+    落盘缓存。返回本轮新查次数。"""
+    now = time.time() if now is None else now
+    qf = scamalytics_query if query_fn is None else query_fn
+    budget = SCAMALYTICS_MAX_NEW_PER_REFRESH
+    queried = 0
+    dirty = False
+    for n in nodes:
+        ip = n.get("ip", "")
+        ent = (cache or {}).get(ip)
+        if (isinstance(ent, dict)
+                and now - ent.get("checked_at", 0) < SCAMALYTICS_CACHE_TTL):
+            n["ext_fraud"] = ent["fraud_score"]
+            n["ext_clean"] = 100 - ent["fraud_score"]
+            continue
+        res = None
+        if budget > 0:
+            budget -= 1
+            queried += 1
+            res = qf(ip, creds)
+        if res is not None:
+            cache[ip] = {"fraud_score": res["fraud_score"],
+                         "risk": res.get("risk", ""), "checked_at": now}
+            dirty = True
+            n["ext_fraud"] = res["fraud_score"]
+            n["ext_clean"] = 100 - res["fraud_score"]
+        else:
+            n["ext_fraud"] = None
+            n["ext_clean"] = None
+    if dirty:
+        save_scamalytics_cache(cache, cache_path)
+    return queried
+
+
+def ext_fraud_blocked(node):
+    """节点是否因新鲜外部欺诈分被过滤：ext_fraud >= 阈值（与本地清洁度
+    高风险档同等对待）。ext 分缺失/为 null（没配 Key、没查到、查询
+    失败）一律不拦——fail-open。"""
+    f = (node or {}).get("ext_fraud")
+    return (isinstance(f, int) and not isinstance(f, bool)
+            and f >= SCAMALYTICS_FRAUD_FILTER)
 
 
 def load_type_cache(path=TYPE_CACHE_PATH):
@@ -316,7 +677,7 @@ def lookup_types(ips, cache):
                 if not ip:
                     continue
                 info = {k: row.get(k) for k in
-                        ("proxy", "hosting", "mobile", "country", "countryCode", "isp", "org", "as")}
+                        ("proxy", "hosting", "mobile", "country", "countryCode", "isp", "org", "as", "asname")}
                 cache[ip] = {"ts": now, "info": info}
                 result[ip] = info
         except Exception as e:
@@ -367,6 +728,109 @@ def prescreen(candidates):
                 except Exception:
                     checks[id(n)] = False
     return [n for n in candidates if checks.get(id(n))]
+
+
+# --- 本地实测探活（延迟实测 + 假活第一层过滤） ---
+def parse_ping_output(text, sent):
+    """解析 ping 输出 -> (avg_ms 或 None, loss_pct, received)。
+    avg 取逐包 time= 的算术平均（10 次平均口径；逐包行缺失时退到 rtt
+    汇总行的 avg）；丢包率按 transmitted/received 汇总行算，汇总行
+    缺失时按逐包行数估。纯函数，不执行任何命令。"""
+    text = text or ""
+    times = []
+    for m in re.finditer(r"time[=<]([0-9.]+)\s*ms", text):
+        try:
+            times.append(float(m.group(1)))
+        except ValueError:
+            pass
+    transmitted, received = sent, len(times)
+    m2 = re.search(r"(\d+)\s+packets transmitted,\s+(\d+)\s+(?:packets\s+)?received",
+                   text)
+    if m2:
+        transmitted, received = int(m2.group(1)), int(m2.group(2))
+    if transmitted <= 0:
+        transmitted = sent
+    loss = (100.0 * (transmitted - received) / transmitted
+            if transmitted else 100.0)
+    if times:
+        avg = round(sum(times) / len(times), 1)
+    elif received > 0:
+        m3 = re.search(r"(?:rtt|round-trip)[^=]*=\s*[0-9.]+/([0-9.]+)/", text)
+        avg = round(float(m3.group(1)), 1) if m3 else None
+    else:
+        avg = None
+    return avg, round(loss, 1), received
+
+
+def run_ping(ip):
+    """对节点 IP 发 PING_COUNT 次 ICMP，返回 ping 原始输出；
+    二进制缺失/超时/异常一律返回空串（由解析层判探活失败）。"""
+    try:
+        r = subprocess.run(
+            ["ping", "-c", str(PING_COUNT), "-i", PING_INTERVAL,
+             "-W", PING_REPLY_WAIT, ip],
+            capture_output=True, text=True, timeout=PING_NODE_TIMEOUT)
+        return r.stdout or ""
+    except Exception:
+        return ""
+
+
+def run_tcp(host, port):
+    """TCP 回退探活：连 OpenVPN 端口 TCP_PROBE_ATTEMPTS 次计时，
+    返回 (成功次平均毫秒 或 None, loss_pct, 成功次数)。"""
+    ok_times = []
+    for _ in range(TCP_PROBE_ATTEMPTS):
+        t0 = time.time()
+        try:
+            with socket.create_connection((host, port), timeout=TCP_PROBE_TIMEOUT):
+                ok_times.append((time.time() - t0) * 1000.0)
+        except OSError:
+            pass
+    if not ok_times:
+        return None, 100.0, 0
+    loss = 100.0 * (TCP_PROBE_ATTEMPTS - len(ok_times)) / TCP_PROBE_ATTEMPTS
+    return round(sum(ok_times) / len(ok_times), 1), round(loss, 1), len(ok_times)
+
+
+def measure_latency(node):
+    """本地实测一个节点 -> {"latency_ms","loss_pct"}；探活失败返回 None。
+    先 ICMP ping 10 次取平均；ICMP 一个包都回不来（全丢/被屏蔽）才
+    回退 TCP 连其 OpenVPN 端口计时。"""
+    avg, loss, received = parse_ping_output(run_ping(node.get("ip", "")),
+                                            PING_COUNT)
+    if received > 0 and avg is not None:
+        return {"latency_ms": avg, "loss_pct": loss}
+    remote = node.get("_remote")
+    if not remote:
+        remote = ovpn_remote(node.get("_ovpn") or decode_ovpn(node))
+    if remote:
+        avg, loss, ok = run_tcp(remote[0], remote[1])
+        if ok > 0 and avg is not None:
+            return {"latency_ms": avg, "loss_pct": loss}
+    return None
+
+
+def probe_latencies(nodes):
+    """并发实测（线程池 PROBE_WORKERS）：把 latency_ms/loss_pct 写回
+    节点 dict，返回探活通过的节点（保持入参顺序）；全无响应且 TCP
+    也不通的节点被剔除（假活第一层过滤，不进候选也不进榜单）。"""
+    import concurrent.futures
+    if not nodes:
+        return []
+    alive = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=PROBE_WORKERS) as ex:
+        futs = {ex.submit(measure_latency, n): n for n in nodes}
+        for fut in futs:
+            n = futs[fut]
+            try:
+                res = fut.result()
+            except Exception:
+                res = None
+            if res:
+                n["latency_ms"] = res["latency_ms"]
+                n["loss_pct"] = res["loss_pct"]
+                alive[id(n)] = True
+    return [n for n in nodes if alive.get(id(n))]
 
 
 # --- 隧道管理 ---
@@ -686,12 +1150,31 @@ class Gateway:
         self.nodes = []
         self.types = {}
         self.type_cache = load_type_cache()
-        self.candidates = []
+        self.pool = []       # 全部国家探活通过的候选（榜单与选路的共同来源）
+        self.candidates = []  # 偏好国家内的候选（pool 的子集，按延迟序）
+        self.bad = load_bad_nodes(BAD_NODES_PATH)
+        self.scam_cache = load_scamalytics_cache(SCAMALYTICS_CACHE_PATH)
         self.exit_info = None
+        self.manual_ip = None  # 手动切换指定的驻留节点 IP（None = 自动选择）
         self.last_refresh = 0.0
         self.last_switch = 0.0
         self.health_fails = 0
         self.state = "down"
+
+    def mark_bad(self, ip, reason):
+        """把节点记入持久化坏名单（隧道级假活）：落盘 bad_nodes.json、
+        立即从池/候选剔除；冷却 BAD_NODE_COOLDOWN 秒内不再入选，
+        到期由 load/is_bad_node 口径自动释放。"""
+        if not ip:
+            return
+        if ip == self.manual_ip:
+            self.manual_ip = None  # 驻留节点被判坏：驻留自动解除
+        self.bad[ip] = {"ts": time.time(), "reason": reason}
+        save_bad_nodes(self.bad, BAD_NODES_PATH)
+        self.pool = [n for n in self.pool if n.get("ip") != ip]
+        self.candidates = [n for n in self.candidates if n.get("ip") != ip]
+        log("节点 %s 记入坏名单（冷却 %d 分钟）：%s"
+            % (ip, BAD_NODE_COOLDOWN // 60, reason))
 
     def refresh_nodes(self):
         try:
@@ -704,26 +1187,87 @@ class Gateway:
             log("拉节点失败（HTTPS 验签口径，用缓存 %d 个）：%s" % (len(self.nodes), e))
         ips = [n["ip"] for n in self.nodes if n.get("ip")]
         self.types = lookup_types(ips, self.type_cache)
-        self.candidates = prescreen(
-            filter_nodes(self.nodes, self.types, self.settings["country"]))
+        # 候选池（全部国家）：住宅硬过滤 -> 清洁度高风险档（<50）直接
+        # 过滤（与假活同等对待）-> 坏名单冷却中剔除 -> 本地实测探活，
+        # 探活失败（ping 10 次全无响应且 TCP 也不通）不进池。
+        pool = []
+        for n in self.nodes:
+            t = self.types.get(n.get("ip", ""))
+            if not is_residential(t):
+                continue
+            if clean_score(t) < CLEAN_TIER_MEDIUM:
+                continue
+            if is_bad_node(self.bad, n.get("ip", "")):
+                continue
+            pool.append(n)
+        self.pool = probe_latencies(pool)
+        # Scamalytics 外部欺诈分（配了 Key 才走这一段）：给探活通过的
+        # 候选补查 ext 分（缓存优先、每轮新查有上限、失败 fail-open），
+        # 新鲜 fraud >= 阈值按高风险过滤（与本地高风险档同等对待）；
+        # 外部分不进排序键。没配 Key 时整段跳过，并剥掉节点上可能残留
+        # 的 ext 键，保证关闭态与未接前逐字节一致。
+        creds = load_scamalytics_credentials()
+        if creds:
+            nq = enrich_scamalytics(self.pool, creds, self.scam_cache)
+            kept = [n for n in self.pool if not ext_fraud_blocked(n)]
+            if len(kept) != len(self.pool):
+                log("Scamalytics 欺诈分过滤：剔除 %d 个（fraud >= %d）"
+                    % (len(self.pool) - len(kept), SCAMALYTICS_FRAUD_FILTER))
+                self.pool = kept
+            if nq:
+                log("Scamalytics 本轮新查 %d 个 IP（每轮上限 %d）"
+                    % (nq, SCAMALYTICS_MAX_NEW_PER_REFRESH))
+        else:
+            for n in self.pool:
+                n.pop("ext_fraud", None)
+                n.pop("ext_clean", None)
+        self.candidates = self._country_candidates()
         self.last_refresh = time.time()
-        log("候选（住宅+国家 %s）：%d 个" % (self.settings["country"] or "不限",
-                                          len(self.candidates)))
+        log("候选池：探活通过 %d 个（偏好国家 %s 内 %d 个）"
+            % (len(self.pool), self.settings["country"] or "不限",
+               len(self.candidates)))
+
+    def _country_candidates(self):
+        """从已探活的池按当前偏好国家取候选（坏名单冷却中的再剔一次），
+        按 candidate_order（实测延迟升序）排列——偏好国家内第一名即
+        待选节点，与榜单该国顺序一致。"""
+        pref = self.settings["country"]
+        sel = [n for n in self.pool
+               if not is_bad_node(self.bad, n.get("ip", ""))
+               and (not pref or n.get("country_code", "") == pref)]
+        return candidate_order(sel, self.types)
 
     def rebuild_candidates(self):
-        self.candidates = prescreen(
-            filter_nodes(self.nodes, self.types, self.settings["country"]))
+        self.candidates = self._country_candidates()
+
+    def _try_node(self, n):
+        """精验拉起单个节点：握手 + 出口校验（连查两次防 ip-api 瞬时
+        抖动误杀）；隧道起来了却查不到出口 = 隧道级假活（不转发），
+        记坏名单冷却并拆隧道。成功 True（exit_info/last_switch 已更新）。"""
+        if not self.tunnel.start(n):
+            return False
+        self.last_switch = time.time()
+        self.health_fails = 0
+        info = check_exit(self.tunnel.dev)
+        if info is None:
+            info = check_exit(self.tunnel.dev)
+        if info is None:
+            self.mark_bad(n.get("ip", ""),
+                          "隧道已建立但出口校验失败（假活）")
+            self.tunnel.stop()
+            return False
+        self.exit_info = info
+        return True
 
     def ensure_tunnel(self):
         """从候选里按顺序精验拉起第一条能通的隧道；全灭返回 False。"""
         cur_ip = self.tunnel.node.get("ip") if self.tunnel.node else None
         for n in self.candidates:
+            if is_bad_node(self.bad, n.get("ip", "")):
+                continue
             if cur_ip and n.get("ip") == cur_ip and self.tunnel.proc:
                 return True
-            if self.tunnel.start(n):
-                self.last_switch = time.time()
-                self.health_fails = 0
-                self.exit_info = check_exit(self.tunnel.dev)
+            if self._try_node(n):
                 return True
         self.tunnel.stop()
         return False
@@ -744,8 +1288,83 @@ class Gateway:
             "exit": self.exit_info,
             "pool_total": len(self.nodes),
             "pool_residential_by_country": pool_by_country(self.nodes, self.types),
+            "pool_refreshed_at": int(self.last_refresh),
+            "pool_next_refresh_at": (int(self.last_refresh + REFRESH_INTERVAL)
+                                     if self.last_refresh else 0),
+            "pool_ranking": pool_ranking(
+                self.pool, self.types, node.get("ip") if node else None,
+                self.settings["country"]),
             "last_switch_at": int(self.last_switch),
         })
+
+    def handle_refresh_request(self):
+        """手动刷新信号：数据目录出现 refresh.request（控制台写的一次性
+        信号文件）就立刻走定时刷新同一条路径（refresh_nodes），先删文件
+        再刷新，避免刷新异常时每 tick 重复触发。返回是否触发了刷新。"""
+        if not os.path.exists(REFRESH_REQUEST_PATH):
+            return False
+        try:
+            os.remove(REFRESH_REQUEST_PATH)
+        except OSError:
+            pass
+        log("手动刷新候选池（收到 refresh.request）")
+        self.refresh_nodes()
+        self.publish_status()
+        return True
+
+    def handle_switch_request(self):
+        """手动切换信号：数据目录出现 switch.request（内容 = 目标节点
+        IP）就切到该节点。先删文件再处理（防异常时每 tick 重复触发）。
+        目标只认当前候选池（pool，与榜单同源）：不在池中记一条日志后
+        忽略；连接/出口校验不过按假活口径记坏名单、回落自动最优候选。
+        成功后该节点驻留（manual_ip）：不改 country_pref，池刷新不顶
+        掉活隧道，健康检查对驻留节点豁免国家一条（见 health_once）。"""
+        if not os.path.exists(SWITCH_REQUEST_PATH):
+            return False
+        ip = ""
+        try:
+            with open(SWITCH_REQUEST_PATH, encoding="utf-8") as f:
+                ip = f.read().strip()
+        except OSError:
+            pass
+        try:
+            os.remove(SWITCH_REQUEST_PATH)
+        except OSError:
+            pass
+        if not ip:
+            return True
+        if not self.settings["enabled"]:
+            log("手动指定节点 %s：网关已停用，已忽略" % ip)
+            return True
+        node = None
+        for n in self.pool:
+            if n.get("ip") == ip:
+                node = n
+                break
+        if node is None:
+            log("手动指定节点 %s 不在当前候选池，已忽略" % ip)
+            return True
+        cur_ip = self.tunnel.node.get("ip") if self.tunnel.node else None
+        if cur_ip == ip and self.tunnel.alive():
+            self.manual_ip = ip
+            log("手动指定节点 %s 已是当前节点，设为驻留" % ip)
+            return True
+        log("手动切换：指定节点 %s（%s，%s）"
+            % (ip, node.get("hostname", "?"), node.get("country_code", "?")))
+        self.state = "switching"
+        self.publish_status()
+        self.tunnel.stop()
+        if self._try_node(node):
+            self.manual_ip = ip
+            self.state = "up"
+            log("手动切换完成：隧道已建立，当前节点 %s" % ip)
+        else:
+            self.manual_ip = None
+            log("手动指定节点 %s 连接失败，已回落自动选择" % ip)
+            self.rebuild_candidates()
+            self.state = "up" if self.ensure_tunnel() else "down"
+        self.publish_status()
+        return True
 
     def health_once(self):
         """一轮健康检查。失败分两类：
@@ -760,13 +1379,22 @@ class Gateway:
         else:
             info = check_exit(self.tunnel.dev)
             if info is None:
+                # 进程活着、隧道在，却查不到出口 = 假活（不转发）：
+                # 记坏名单冷却后再按确凿死亡漂移
                 dead = True
                 self.health_fails = HEALTH_FAIL_THRESHOLD
+                cur = self.tunnel.node.get("ip") if self.tunnel.node else None
+                if cur:
+                    self.mark_bad(cur, "隧道在但出口校验失败（假活）")
             else:
                 self.exit_info = info
                 bad = False
                 pref = self.settings["country"]
-                if pref and info["country_code"] != pref:
+                # 手动驻留节点豁免「国家须等于偏好」一条：用户亲手选的
+                # 节点可以跨偏好国家驻留；非住宅仍算失败（住宅是网关的命）
+                pinned = (self.manual_ip and self.tunnel.node
+                          and self.tunnel.node.get("ip") == self.manual_ip)
+                if pref and info["country_code"] != pref and not pinned:
                     bad = True
                 if not info["residential"]:
                     bad = True
@@ -775,6 +1403,7 @@ class Gateway:
             if not dead and time.time() - self.last_switch < SWITCH_COOLDOWN and self.tunnel.proc:
                 return  # 冷却期内先忍着，不抖（只对「活着但不对」）
             log("健康检查连续失败 %d 次，漂移换节点" % self.health_fails)
+            self.manual_ip = None  # 健康漂移发生：手动驻留随之解除
             self.state = "switching"
             self.publish_status()
             self.tunnel.stop()
@@ -798,7 +1427,9 @@ class Gateway:
         if new["port"] != old_port and new["enabled"]:
             self.socks.start(new["port"])
         if new["country"] != old_country:
-            # 国家偏好变了：当前节点不在新国家就立刻漂移
+            # 国家偏好变了：手动驻留解除（新偏好是更新的用户指令）；
+            # 当前节点不在新国家就立刻漂移
+            self.manual_ip = None
             cur_cc = self.tunnel.node.get("country_code") if self.tunnel.node else None
             if new["country"] and cur_cc and cur_cc != new["country"]:
                 self.tunnel.stop()
@@ -815,6 +1446,8 @@ class Gateway:
         while True:
             try:
                 self.reload_settings()
+                self.handle_refresh_request()
+                self.handle_switch_request()
                 if not self.settings["enabled"]:
                     if self.tunnel.proc:
                         self.tunnel.stop()

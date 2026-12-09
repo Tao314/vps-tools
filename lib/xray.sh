@@ -16,6 +16,7 @@ XRAY_DEFAULT_SNI="www.microsoft.com"
 TROJANX_DEFAULT_PORT="10443"
 TROJANX_TAG="trojan-x-in"
 XRAY_VPNGATE_TAG="vpngate-out" # VPNGate 网关接线（xray_vpngate_apply）的 socks 出站 tag；routing 兜底规则的 outboundTag 也是它
+XRAY_DIRECT_TAG="direct" # 安装模板里 freedom 直连出站的 tag；接线开态的本机公网 IP 豁免规则指向它
 XRAY_VLESS_TAG="vless-in" # 接线时给 VLESS 入站补的 tag（安装模板里它没 tag，兜底规则靠 inboundTag 匹配必须有）；撤线时摘掉
 
 # --- Xray 配置 JSON 序列化口径（全仓唯一出口，用户 2026-12-09 定案：round trip 必须逐字节）---
@@ -611,25 +612,34 @@ trojanx_manage_menu() {
 # on：加 socks 出站（tag vpngate-out）+ 一条兜底 routing 规则插到现有规则最前面：
 #     inboundTag 命中全部入站、network tcp,udp -> outboundTag vpngate-out，客户端全部流量走网关；
 #     VLESS 入站模板里没 tag，on 时给它补 tag vless-in、off 时摘掉（trojan-x-in 本来就有 tag）。
-#     没有任何指向直连的兜底：SOCKS 递不过去就是连接失败，不回落（用户定案口径）。
+#     兜底之前另有一条本机公网 IP 直连豁免（目标 = 本机公网 IP/32 -> direct）：管理面
+#     （网页控制台域名解析到本机公网 IP）不走被管理的住宅隧道，网关切换节点时控制台
+#     不跟着断（用户 2026-12-09 定案：管理面不走被管理的数据面）。豁免只认这一个
+#     目标 IP，不是直连兜底：其余流量 SOCKS 递不过去仍是连接失败，不回落。
 # off：把上面这些按 tag 原样撤掉。接线内容全部以 vpngate-out / vless-in 识别，变换先撤旧再重加，重复 apply 幂等；
 # 没接过线且 mode=off 时一个字节都不动（回归红线）。服务器本机与其他内部出站不经过入站，不受接线影响。
 
-xray_vpngate_transform() { # xray_vpngate_transform <源> <目标> <on|off> <端口>：纯变换（python），失败返回 1
-  local src="$1" dst="$2" mode="$3" port="$4"
+xray_vpngate_transform() { # xray_vpngate_transform <源> <目标> <on|off> <端口> <本机公网IP>：纯变换（python），失败返回 1；豁免规则靠形状识别（outboundTag=direct + 单个 /32 ip + tcp,udp + inboundTag），IP 变了重 apply 也能撤干净
+  local src="$1" dst="$2" mode="$3" port="$4" self_ip="$5"
   command -v python3 >/dev/null 2>&1 || return 1
-  python3 - "$src" "$dst" "$mode" "$port" "$XRAY_VPNGATE_TAG" "$XRAY_VLESS_TAG" <<'PYEOF' || return 1
+  python3 - "$src" "$dst" "$mode" "$port" "$XRAY_VPNGATE_TAG" "$XRAY_VLESS_TAG" "$XRAY_DIRECT_TAG" "$self_ip" <<'PYEOF' || return 1
 import json, sys
-src, dst, mode, port, tag, vtag = sys.argv[1:7]
+src, dst, mode, port, tag, vtag, dtag, self_ip = sys.argv[1:9]
 try:
     cfg = json.load(open(src))
 except Exception:
     sys.exit(1)
-# 先撤旧接线（幂等：接线内容全部以 tag 识别，撤干净再按当前开关重加）
+def is_exempt(r):
+    ip = r.get("ip")
+    return (r.get("outboundTag") == dtag and isinstance(ip, list) and len(ip) == 1
+            and isinstance(ip[0], str) and ip[0].endswith("/32")
+            and r.get("network") == "tcp,udp" and "inboundTag" in r)
+# 先撤旧接线（幂等：接线内容全部以 tag/形状识别，撤干净再按当前开关重加）
 cfg["outbounds"] = [o for o in (cfg.get("outbounds") or []) if o.get("tag") != tag]
 routing = cfg.get("routing")
 if isinstance(routing, dict):
-    rest = [r for r in (routing.get("rules") or []) if r.get("outboundTag") != tag]
+    rest = [r for r in (routing.get("rules") or [])
+            if r.get("outboundTag") != tag and not is_exempt(r)]
     if rest:
         routing["rules"] = rest
     else:
@@ -651,26 +661,35 @@ if mode == "on":
         "settings": {"servers": [{"address": "127.0.0.1", "port": int(port)}]},
     })
     routing = cfg.setdefault("routing", {})
+    exempt = {"type": "field", "inboundTag": tags, "ip": [self_ip + "/32"],
+              "network": "tcp,udp", "outboundTag": dtag}
     catch = {"type": "field", "inboundTag": tags, "network": "tcp,udp", "outboundTag": tag}
-    routing["rules"] = [catch] + (routing.get("rules") or [])
+    routing["rules"] = [exempt, catch] + (routing.get("rules") or [])
 with open(dst, "w") as f:
     json.dump(cfg, f, ensure_ascii=False) # 只产中间结果，最终格式由 xray_json_dump 收口
 PYEOF
   xray_json_dump "$dst" "$dst"
 }
 
-xray_vpngate_structure_ok() { # xray_vpngate_structure_ok <文件> <on|off> <端口>：on 时 vpngate-out 出站唯一且端口对、兜底规则唯一且 inboundTag 覆盖全部入站 tag、network 为 tcp,udp；off 时不许残留接线。python3 不可用时跳过（返回 0）
-  local f="$1" mode="$2" port="$3"
+xray_vpngate_structure_ok() { # xray_vpngate_structure_ok <文件> <on|off> <端口> <本机公网IP>：on 时 vpngate-out 出站唯一且端口对、兜底规则唯一且 inboundTag 覆盖全部入站 tag、network 为 tcp,udp、本机公网 IP 豁免规则唯一且排在兜底之前；off 时不许残留接线（含豁免）。python3 不可用时跳过（返回 0）
+  local f="$1" mode="$2" port="$3" self_ip="$4"
   command -v python3 >/dev/null 2>&1 || return 0
-  python3 - "$f" "$mode" "$port" "$XRAY_VPNGATE_TAG" <<'PYEOF'
+  python3 - "$f" "$mode" "$port" "$XRAY_VPNGATE_TAG" "$XRAY_DIRECT_TAG" "$self_ip" <<'PYEOF'
 import json, sys
 try:
     cfg = json.load(open(sys.argv[1]))
 except Exception:
     sys.exit(1)
-mode, port, tag = sys.argv[2], int(sys.argv[3]), sys.argv[4]
+mode, port, tag, dtag, self_ip = sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
 obs = [o for o in (cfg.get("outbounds") or []) if o.get("tag") == tag]
-rules = [r for r in ((cfg.get("routing") or {}).get("rules") or []) if r.get("outboundTag") == tag]
+all_rules = (cfg.get("routing") or {}).get("rules") or []
+rules = [r for r in all_rules if r.get("outboundTag") == tag]
+def is_exempt(r):
+    ip = r.get("ip")
+    return (r.get("outboundTag") == dtag and isinstance(ip, list) and len(ip) == 1
+            and isinstance(ip[0], str) and ip[0].endswith("/32")
+            and r.get("network") == "tcp,udp" and "inboundTag" in r)
+exempts = [r for r in all_rules if is_exempt(r)]
 if mode == "on":
     if len(obs) != 1 or obs[0].get("protocol") != "socks":
         sys.exit(1)
@@ -685,29 +704,38 @@ if mode == "on":
     want = {ib.get("tag") for ib in (cfg.get("inbounds") or []) if ib.get("tag")}
     if set(r.get("inboundTag") or []) != want or not want:
         sys.exit(1)
+    if len(exempts) != 1 or exempts[0].get("ip") != [self_ip + "/32"]:
+        sys.exit(1)
+    if set(exempts[0].get("inboundTag") or []) != want:
+        sys.exit(1)
+    if all_rules.index(exempts[0]) > all_rules.index(r):
+        sys.exit(1)
 else:
-    if obs or rules:
+    if obs or rules or exempts:
         sys.exit(1)
 sys.exit(0)
 PYEOF
 }
 
-xray_vpngate_apply() { # xray_vpngate_apply <on|off> <端口>（由 lib/vpngate.sh 的 vpngate_apply 调用）：变换 -> 校验 -> 结构自检 -> 备份 -> 原子写 -> 在跑才重启；没接过线且 mode=off 时直接返回、不动文件
-  local mode="$1" port="$2" tmp bak
+xray_vpngate_apply() { # xray_vpngate_apply <on|off> <端口> [本机公网IP]（由 lib/vpngate.sh 的 vpngate_apply 调用）：变换 -> 校验 -> 结构自检 -> 备份 -> 原子写 -> 在跑才重启；没接过线且 mode=off 时直接返回、不动文件；mode=on 必须带合法公网 IP（生成管理面直连豁免），缺了中止不动文件
+  local mode="$1" port="$2" self_ip="${3:-}" tmp bak
   if [[ "$DRY_RUN" = "1" ]]; then
     info "[干跑] Xray 接线：mode=$mode，SOCKS 127.0.0.1:$port（route_all 全量）；备份 $XRAY_CONFIG 后写入接线、校验通过才重启 xray"
     return 0
   fi
   [[ -f "$XRAY_CONFIG" ]] || { error "没找到 $XRAY_CONFIG，Xray 可能还没安装。"; return 1; }
   command -v python3 >/dev/null 2>&1 || { error "改 Xray 配置需要 python3，未找到，已中止（配置没动）。"; return 1; }
+  if [[ "$mode" = "on" ]] && ! valid_ipv4 "$self_ip"; then
+    error "开接线需要本机公网 IP 生成管理面直连豁免规则，没拿到合法 IP，已中止（配置没动）。"; return 1
+  fi
   if [[ "$mode" != "on" ]] && ! grep -q "\"$XRAY_VPNGATE_TAG\"" "$XRAY_CONFIG"; then
     info "Xray 未接 VPNGate 线，无需变更。"; return 0
   fi
   tmp="$(mktemp --suffix=.json)" # 必须带 .json 后缀：xray run -test 靠扩展名判格式，无后缀临时文件必失败（cc2 真机实证）
-  xray_vpngate_transform "$XRAY_CONFIG" "$tmp" "$mode" "$port" || { error "生成接线后的 Xray 配置失败，原配置没动。"; rm -f "$tmp"; return 1; }
+  xray_vpngate_transform "$XRAY_CONFIG" "$tmp" "$mode" "$port" "$self_ip" || { error "生成接线后的 Xray 配置失败，原配置没动。"; rm -f "$tmp"; return 1; }
   if cmp -s "$tmp" "$XRAY_CONFIG"; then info "Xray 配置已是最新接线状态，未改动。"; rm -f "$tmp"; return 0; fi
   validate_json "$tmp" || { error "接线后的 Xray 配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
-  xray_vpngate_structure_ok "$tmp" "$mode" "$port" || { error "接线后的 Xray 配置结构自检没过（vpngate-out 出站/兜底规则不对），原配置没动。"; rm -f "$tmp"; return 1; }
+  xray_vpngate_structure_ok "$tmp" "$mode" "$port" "$self_ip" || { error "接线后的 Xray 配置结构自检没过（vpngate-out 出站/兜底规则/公网 IP 豁免不对），原配置没动。"; rm -f "$tmp"; return 1; }
   if [[ -x "$XRAY_BIN" ]] && ! "$XRAY_BIN" run -test -config "$tmp" >/dev/null 2>&1; then
     error "Xray 原生校验（run -test）没过，原配置没动。"; rm -f "$tmp"; return 1
   fi

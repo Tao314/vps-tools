@@ -535,16 +535,19 @@ hy2_masquerade_change() { # 管理菜单项：改伪装站地址
 # 总开关 route_all 在 lib/vpngate.sh（state 的 vpngate_route_all），本节只按 vpngate_apply 传进来的
 # <on|off> <端口> 把接线写进/撤出 config.yaml。on 的写法按官方 2.14.0 结构取最稳的一种：
 # outbounds 列表只放 vpngate 一个 socks5 出站（未命中 ACL 时默认就走列表第一个出站），
-# 再加一条无 match 的 acl 兜底规则指向 vpngate（ACL 自 2.14.0 起用 acl.rules 表达式语法，无 match = 匹配一切）——
-# 双保险且没有任何指向直连出站的规则：隧道断了流量宁可失败也不回落直连（用户定案口径）。
+# acl 兜底规则（无 match、指向 vpngate；ACL 自 2.14.0 起用 acl.rules 表达式语法，无 match = 匹配一切）之前
+# 加一条本机公网 IP 直连豁免：outbound 用内置 direct、match 用 cidr("本机公网IP/32") 表达式（官方文档口径：
+# 域名请求先解析再按 IP 规则匹配，控制台域名解析到本机公网 IP 即命中）——管理面不走被管理的住宅隧道，
+# 网关切换节点时控制台不跟着断（用户 2026-12-09 定案）。豁免只认这一个目标 IP，不是直连兜底：
+# 其余流量隧道断了仍宁可失败也不回落直连（用户定案口径）。
 # off 时整段撤掉；配置里没有这两段且 mode=off 时一个字节都不动（回归红线）。
 hy2_vpngate_strip() { # hy2_vpngate_strip <文件>：去掉顶层 outbounds/acl 段与接线标记注释，结果打到 stdout
   awk '/^# vps-tools vpngate/ {next} /^(outbounds|acl):/ {skip=1; next} skip && /^[A-Za-z]/ {skip=0} !skip {print}' "$1"
 }
 
-hy2_vpngate_block() { # hy2_vpngate_block <端口>：生成 outbounds + acl 段打到 stdout
-  local port="$1"
-  echo "# vps-tools vpngate 接线（自动生成，请勿手改；开关在 VPNGate 管理菜单的「全部流量走住宅出口」）"
+hy2_vpngate_block() { # hy2_vpngate_block <端口> [本机公网IP]：生成 outbounds + acl 段打到 stdout；带 IP 时兜底前加一条 direct 豁免（match cidr 表达式）
+  local port="$1" self_ip="${2:-}"
+  echo "# vps-tools vpngate 接线（自动生成，请勿手改；开关在网页控制台的「全部流量走住宅出口」）"
   echo "outbounds:"
   echo "  - name: vpngate"
   echo "    type: socks5"
@@ -552,13 +555,17 @@ hy2_vpngate_block() { # hy2_vpngate_block <端口>：生成 outbounds + acl 段�
   echo "      addr: 127.0.0.1:${port}"
   echo "acl:"
   echo "  rules:"
+  if [[ -n "$self_ip" ]]; then
+    echo "    - outbound: direct"
+    echo "      match: cidr(\"${self_ip}/32\")"
+  fi
   echo "    - outbound: vpngate"
 }
 
-hy2_vpngate_structure_ok() { # hy2_vpngate_structure_ok <文件> <on|off> <端口>：on 时 vpngate 出站唯一且地址/端口对、acl 只有一条无 match 的兜底规则指向 vpngate；off 时不许残留接线出站/规则。python3/yaml 不可用时跳过（返回 0）
-  local f="$1" mode="$2" port="$3"
+hy2_vpngate_structure_ok() { # hy2_vpngate_structure_ok <文件> <on|off> <端口> <本机公网IP>：on 时 vpngate 出站唯一且地址/端口对、acl 恰两条（本机公网 IP direct 豁免在前、无 match 兜底指向 vpngate 在后）；off 时不许残留接线出站/规则。python3/yaml 不可用时跳过（返回 0）
+  local f="$1" mode="$2" port="$3" self_ip="$4"
   command -v python3 >/dev/null 2>&1 || return 0
-  python3 - "$f" "$mode" "$port" <<'HY2PYEOF'
+  python3 - "$f" "$mode" "$port" "$self_ip" <<'HY2PYEOF'
 import sys
 try:
     import yaml
@@ -570,7 +577,7 @@ except Exception:
     sys.exit(1)
 if not isinstance(c, dict):
     sys.exit(1)
-mode, port = sys.argv[2], sys.argv[3]
+mode, port, self_ip = sys.argv[2], sys.argv[3], sys.argv[4]
 obs = c.get("outbounds") or []
 vg = [o for o in obs if isinstance(o, dict) and o.get("name") == "vpngate"]
 rules = ((c.get("acl") or {}).get("rules")) or []
@@ -579,9 +586,13 @@ if mode == "on":
         sys.exit(1)
     if str((vg[0].get("socks5") or {}).get("addr")) != "127.0.0.1:" + port:
         sys.exit(1)
-    if len(rules) != 1:
+    if len(rules) != 2:
         sys.exit(1)
-    if rules[0].get("outbound") != "vpngate" or rules[0].get("match"):
+    if rules[0].get("outbound") != "direct":
+        sys.exit(1)
+    if str(rules[0].get("match")) != 'cidr("%s/32")' % self_ip:
+        sys.exit(1)
+    if rules[1].get("outbound") != "vpngate" or rules[1].get("match"):
         sys.exit(1)
 else:
     if vg or rules:
@@ -617,24 +628,27 @@ hy2_vpngate_probe_ok() { # hy2_vpngate_probe_ok <变换后配置>：原生冒烟
   [[ "$alive" = "1" ]]
 }
 
-hy2_vpngate_apply() { # hy2_vpngate_apply <on|off> <端口>（由 lib/vpngate.sh 的 vpngate_apply 调用）：变换 -> 校验 -> 结构自检 -> 备份 -> 原子写 -> 重启；没接过线且 mode=off 时直接返回、不动文件
-  local mode="$1" port="$2" tmp bak
+hy2_vpngate_apply() { # hy2_vpngate_apply <on|off> <端口> [本机公网IP]（由 lib/vpngate.sh 的 vpngate_apply 调用）：变换 -> 校验 -> 结构自检 -> 备份 -> 原子写 -> 重启；没接过线且 mode=off 时直接返回、不动文件；mode=on 必须带合法公网 IP（生成管理面直连豁免），缺了中止不动文件
+  local mode="$1" port="$2" self_ip="${3:-}" tmp bak
   if [[ "$DRY_RUN" = "1" ]]; then
     info "[干跑] Hysteria2 接线：mode=$mode，SOCKS 127.0.0.1:$port（route_all 全量）；备份 $HY2_CONFIG 后写入 outbounds/acl 两段、校验通过才重启 $HY2_SERVICE"
     return 0
   fi
   [[ -f "$HY2_CONFIG" ]] || { error "没找到 $HY2_CONFIG，Hysteria2 可能还没安装。"; return 1; }
+  if [[ "$mode" = "on" ]] && ! valid_ipv4 "$self_ip"; then
+    error "开接线需要本机公网 IP 生成管理面直连豁免规则，没拿到合法 IP，已中止（配置没动）。"; return 1
+  fi
   if [[ "$mode" != "on" ]] && ! grep -qE '^(outbounds|acl):' "$HY2_CONFIG"; then
     info "Hysteria2 未接 VPNGate 线，无需变更。"; return 0
   fi
   tmp="$(mktemp)"
   hy2_vpngate_strip "$HY2_CONFIG" > "$tmp"
-  if [[ "$mode" = "on" ]]; then hy2_vpngate_block "$port" >> "$tmp"; fi
+  if [[ "$mode" = "on" ]]; then hy2_vpngate_block "$port" "$self_ip" >> "$tmp"; fi
   hy2_bind_listen "$tmp" || true # 整份重写顺带把通配 listen 改绑主网卡地址（与安装模板口径一致）
   if cmp -s "$tmp" "$HY2_CONFIG"; then info "Hysteria2 配置已是最新接线状态，未改动。"; rm -f "$tmp"; return 0; fi
   validate_yaml "$tmp" || { error "接线后的 Hysteria2 配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
   hy2_config_structure_ok "$tmp" "$(get_state hy2_obfs_enabled)" || { error "接线后的 Hysteria2 配置结构自检没过（auth/obfs 密码层级不对），原配置没动。"; rm -f "$tmp"; return 1; }
-  hy2_vpngate_structure_ok "$tmp" "$mode" "$port" || { error "接线后的 Hysteria2 配置结构自检没过（outbounds/acl 落点不对），原配置没动。"; rm -f "$tmp"; return 1; }
+  hy2_vpngate_structure_ok "$tmp" "$mode" "$port" "$self_ip" || { error "接线后的 Hysteria2 配置结构自检没过（outbounds/acl 落点不对），原配置没动。"; rm -f "$tmp"; return 1; }
   if [[ "$mode" = "on" ]] && ! hy2_vpngate_probe_ok "$tmp"; then
     error "Hysteria2 原生冒烟校验（探针口实起 server）没过，原配置没动。"; rm -f "$tmp"; return 1
   fi

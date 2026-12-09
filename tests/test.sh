@@ -1091,6 +1091,409 @@ try:
     print("VG_HEALTH_WRONG_OK")
 finally:
     m.check_exit = _real_check_exit
+# --- 手动切换（switch.request）+ 驻留豁免（2026-12-09 追加）：信号拾取
+# 与删除、目标不在池忽略、连接成功驻留落位、失败回落自动选择；
+# 驻留节点跨偏好国家不被健康检查判坏，解除驻留后同一情形恢复判坏 ---
+_sdir = tempfile.mkdtemp()
+_real_srp, _real_logp2 = m.SWITCH_REQUEST_PATH, m.LOG_PATH
+m.SWITCH_REQUEST_PATH = os.path.join(_sdir, "switch.request")
+m.LOG_PATH = os.path.join(_sdir, "vpngate.log")
+try:
+    def _mk_switch_gw():
+        g = m.Gateway()
+        g.settings = {"country": "JP", "port": 17928, "enabled": True}
+        g.publish_status = lambda: None
+        return g
+    _swg = _mk_switch_gw()
+    _swg.pool = [{"ip": "203.0.113.41", "hostname": "m1", "country_code": "KR"},
+                 {"ip": "203.0.113.42", "hostname": "m2", "country_code": "JP"}]
+    _swg.candidates = list(_swg.pool)
+    _tried = []
+    def _try_ok(n):
+        _tried.append(n.get("ip"))
+        _swg.tunnel.node = n
+        _swg.tunnel.proc = _FakeProc(None)
+        _swg.tunnel.dev = "tun0"
+        _swg.exit_info = {"ip": "203.0.113.99", "country_code": n.get("country_code"),
+                          "country": "X", "isp": "i", "residential": True}
+        return True
+    _swg._try_node = _try_ok
+    with open(m.SWITCH_REQUEST_PATH, "w") as f: f.write("203.0.113.250\n")
+    assert _swg.handle_switch_request() is True
+    assert not os.path.exists(m.SWITCH_REQUEST_PATH) and _tried == []
+    print("VG_SWITCH_MISS_OK")
+    with open(m.SWITCH_REQUEST_PATH, "w") as f: f.write("203.0.113.41\n")
+    assert _swg.handle_switch_request() is True
+    assert _tried == ["203.0.113.41"] and _swg.manual_ip == "203.0.113.41"
+    assert not os.path.exists(m.SWITCH_REQUEST_PATH)
+    print("VG_SWITCH_OK")
+    _real_ce2 = m.check_exit
+    m.check_exit = lambda dev: {"ip": "203.0.113.41", "country_code": "KR",
+                                "country": "Korea", "isp": "i", "residential": True}
+    try:
+        _swg.health_fails = 0
+        _swg.health_once()
+        assert _swg.health_fails == 0, _swg.health_fails
+        _swg.manual_ip = None
+        _swg.health_once()
+        assert _swg.health_fails == 1, _swg.health_fails
+    finally:
+        m.check_exit = _real_ce2
+    print("VG_SWITCH_RESIDENT_OK")
+    _swg2 = _mk_switch_gw()
+    _swg2.pool = [{"ip": "203.0.113.43", "hostname": "m3", "country_code": "JP"}]
+    _swg2.candidates = list(_swg2.pool)
+    _swg2._try_node = lambda n: False
+    _ens = []
+    _swg2.ensure_tunnel = lambda: (_ens.append(1), True)[1]
+    _swg2.rebuild_candidates = lambda: None
+    with open(m.SWITCH_REQUEST_PATH, "w") as f: f.write("203.0.113.43\n")
+    assert _swg2.handle_switch_request() is True
+    assert _ens == [1] and _swg2.manual_ip is None
+    print("VG_SWITCH_FALLBACK_OK")
+finally:
+    m.SWITCH_REQUEST_PATH, m.LOG_PATH = _real_srp, _real_logp2
+# --- 池刷新时间/手动刷新/排名/清洁度（2026-12-09 追加） ---
+assert nodes[0]["ping"] == 10 and nodes[1]["ping"] == 10
+print("VG_PARSE_PING_OK")
+RES_FULL = {"proxy": False, "hosting": False, "mobile": False,
+            "isp": "Nice ISP", "org": "Nice Org", "as": "AS123 Nice", "asname": "NICE"}
+assert m.clean_score(RES_FULL) == 100
+assert m.clean_score(dict(RES_FULL, proxy=True)) == 40
+assert m.clean_score(dict(RES_FULL, hosting=True)) == 40
+assert m.clean_score(dict(RES_FULL, proxy=True, hosting=True)) == 0
+assert m.clean_score(dict(RES_FULL, isp="Example Hosting Ltd")) == 75
+assert m.clean_score(dict(RES_FULL, org="OVH SAS")) == 75
+assert m.clean_score(dict(RES_FULL, asname="AMAZON-AES")) == 75
+assert m.clean_score(dict(RES_FULL, isp="Example Hosting Ltd", mobile=True)) == 85
+assert m.clean_score(dict(RES_FULL, mobile=True)) == 100
+assert m.clean_score(None) == 0 and m.clean_score("x") == 0
+print("VG_CLEAN_OK")
+assert m.clean_tier(100) == "干净" and m.clean_tier(80) == "干净"
+assert m.clean_tier(79) == "中等" and m.clean_tier(50) == "中等"
+assert m.clean_tier(49) == "高风险" and m.clean_tier(0) == "高风险"
+print("VG_CLEAN_TIER_OK")
+_onodes = [
+    {"hostname": "dirty-fast", "ip": "203.0.113.41", "score": 90, "speed": 5000, "country_code": "JP", "latency_ms": 20.0, "loss_pct": 0.0},
+    {"hostname": "clean-slow", "ip": "203.0.113.42", "score": 50, "speed": 1000, "country_code": "JP", "latency_ms": 80.0, "loss_pct": 0.0},
+    {"hostname": "mid", "ip": "203.0.113.43", "score": 70, "speed": 3000, "country_code": "JP", "latency_ms": 20.0, "loss_pct": 10.0},
+]
+_otypes = {
+    "203.0.113.41": {"proxy": False, "hosting": False, "mobile": False, "isp": "Bad Hosting Inc"},
+    "203.0.113.42": {"proxy": False, "hosting": False, "mobile": True, "isp": "Nice Mobile"},
+    "203.0.113.43": {"proxy": False, "hosting": False, "mobile": False, "isp": "Plain ISP"},
+}
+# 新口径（取代清洁分优先）：实测延迟升序优先——dirty-fast 与 mid 同为 20ms，
+# 同延迟比清洁分：mid(100) 在 dirty-fast(75) 前；clean-slow 延迟 80ms 垫底，
+# 官方分最高（dirty-fast 90）也压不过延迟
+_o = m.filter_nodes(_onodes, _otypes, "JP")
+assert [n["hostname"] for n in _o] == ["mid", "dirty-fast", "clean-slow"], [n["hostname"] for n in _o]
+print("VG_ORDER_OK")
+# 扁平榜单：偏好国家（JP）在前、其余按国家码序（AU < KR）；国家内延迟升序
+_rnodes = [
+    {"hostname": "kr-low", "ip": "203.0.113.51", "score": 60, "speed": 2000, "country_code": "KR", "latency_ms": 15.0, "loss_pct": 0.0},
+    {"hostname": "jp-slow", "ip": "203.0.113.52", "score": 99, "speed": 9000, "country_code": "JP", "latency_ms": 90.0, "loss_pct": 0.0},
+    {"hostname": "jp-fast", "ip": "203.0.113.53", "score": 10, "speed": 1000, "country_code": "JP", "latency_ms": 9.0, "loss_pct": 20.0},
+    {"hostname": "au-mid", "ip": "203.0.113.54", "score": 50, "speed": 5000, "country_code": "AU", "latency_ms": 40.0, "loss_pct": 0.0},
+]
+_rtypes = {n["ip"]: dict(RES_FULL) for n in _rnodes}
+_rk = m.pool_ranking(_rnodes, _rtypes, current_ip="203.0.113.51", pref_country="JP")
+assert [e["hostname"] for e in _rk] == ["jp-fast", "jp-slow", "au-mid", "kr-low"], [e["hostname"] for e in _rk]
+assert [e["rank"] for e in _rk] == [1, 2, 3, 4]
+assert _rk[0]["latency_ms"] == 9.0 and _rk[0]["loss_pct"] == 20.0 and _rk[0]["speed"] == 1000
+assert _rk[0]["clean"] == 100 and _rk[0]["tier"] == "干净" and "current" not in _rk[0]
+assert _rk[3].get("current") is True and _rk[3]["country_code"] == "KR"
+assert "ping" not in _rk[0] and "speed_mbps" not in _rk[0]
+print("VG_RANKING_OK")
+_many = [dict(_onodes[2], hostname="n%02d" % i, ip="203.0.114.%d" % i, score=100 - i, latency_ms=float(i + 1)) for i in range(25)]
+_mtypes = {n["ip"]: dict(_otypes["203.0.113.43"]) for n in _many}
+_rk25 = m.pool_ranking(_many, _mtypes)
+assert len(_rk25) == 20 and _rk25[0]["latency_ms"] == 1.0 and _rk25[-1]["rank"] == 20
+print("VG_RANKING_LIMIT_OK")
+_wide = []
+_wtypes = {}
+for _ci, _cc in enumerate(["AA", "BB", "CC", "DD", "EE", "FF"]):
+    for _i in range(20):
+        _ip = "203.0.12%d.%d" % (_ci, _i)
+        _wide.append({"hostname": "%s-%02d" % (_cc, _i), "ip": _ip, "score": 50,
+                      "speed": 100, "country_code": _cc, "latency_ms": float(_i + 1), "loss_pct": 0.0})
+        _wtypes[_ip] = dict(_otypes["203.0.113.43"])
+_rkw = m.pool_ranking(_wide, _wtypes)
+assert len(_rkw) == 100 and _rkw[-1]["rank"] == 100
+print("VG_RANKING_TOTAL_OK")
+_capst = {}
+_real_ws = m.write_status
+m.write_status = lambda st: _capst.update(st)
+try:
+    _g = m.Gateway()
+    _g.nodes = nodes
+    _g.types = types
+    _g.pool = [dict(nodes[0], latency_ms=30.0, loss_pct=0.0),
+               dict(nodes[2], latency_ms=10.0, loss_pct=0.0)]
+    _g.candidates = m.filter_nodes(nodes, types, "")
+    _g.last_refresh = 1700000000.0
+    _g.publish_status()
+finally:
+    m.write_status = _real_ws
+assert _capst["pool_refreshed_at"] == 1700000000, _capst.get("pool_refreshed_at")
+assert _capst["pool_next_refresh_at"] == 1700000000 + m.REFRESH_INTERVAL
+# 扁平榜单：偏好国（默认 JP）在前 -> jp-a 先于 kr-c（哪怕 kr-c 延迟更低）
+assert [e["hostname"] for e in _capst["pool_ranking"]] == ["jp-a", "kr-c"]
+assert all("clean" in e and "tier" in e for e in _capst["pool_ranking"])
+assert _capst["pool_ranking"][0]["speed"] == 1000 and _capst["pool_ranking"][0]["latency_ms"] == 30.0
+print("VG_STATUS_FIELDS_OK")
+_rdir = tempfile.mkdtemp()
+_real_rrp, _real_logp = m.REFRESH_REQUEST_PATH, m.LOG_PATH
+m.REFRESH_REQUEST_PATH = os.path.join(_rdir, "refresh.request")
+m.LOG_PATH = os.path.join(_rdir, "vpngate.log")
+try:
+    _g2 = m.Gateway()
+    _g2.calls = 0
+    def _fake_refresh():
+        _g2.calls += 1
+    _g2.refresh_nodes = _fake_refresh
+    _g2.publish_status = lambda: None
+    assert _g2.handle_refresh_request() is False and _g2.calls == 0
+    open(m.REFRESH_REQUEST_PATH, "w").close()
+    assert _g2.handle_refresh_request() is True and _g2.calls == 1
+    assert not os.path.exists(m.REFRESH_REQUEST_PATH)
+    assert _g2.handle_refresh_request() is False and _g2.calls == 1
+    assert "手动刷新候选池" in open(m.LOG_PATH, encoding="utf-8").read()
+    print("VG_REFRESH_REQ_OK")
+finally:
+    m.REFRESH_REQUEST_PATH, m.LOG_PATH = _real_rrp, _real_logp
+# --- 本地实测探活（2026-12-09 排名升级）：ping 10 次平均/丢包/TCP 回退/探活剔除 ---
+_PING_LINES = "\n".join(
+    "64 bytes from 203.0.113.60: icmp_seq=%d ttl=117 time=%.1f ms" % (i + 1, 10.0 + i)
+    for i in range(10))
+_PING_OK = ("PING 203.0.113.60 (203.0.113.60) 56(84) bytes of data.\n" + _PING_LINES +
+            "\n--- 203.0.113.60 ping statistics ---\n"
+            "10 packets transmitted, 10 received, 0% packet loss, time 1805ms\n"
+            "rtt min/avg/max/mdev = 10.0/14.5/19.0/2.8 ms\n")
+_avg, _loss, _recv = m.parse_ping_output(_PING_OK, 10)
+assert _recv == 10 and _loss == 0.0 and _avg == 14.5, (_avg, _loss, _recv)
+print("VG_PING_PARSE_OK")
+_PING_PART = ("\n".join(
+    "64 bytes from 203.0.113.60: icmp_seq=%d ttl=117 time=20.0 ms" % (i + 1)
+    for i in range(7)) +
+    "\n10 packets transmitted, 7 received, 30% packet loss, time 1810ms\n")
+_avg, _loss, _recv = m.parse_ping_output(_PING_PART, 10)
+assert _recv == 7 and _loss == 30.0 and _avg == 20.0, (_avg, _loss, _recv)
+_PING_DEAD = "10 packets transmitted, 0 received, 100% packet loss, time 9000ms\n"
+_avg, _loss, _recv = m.parse_ping_output(_PING_DEAD, 10)
+assert _recv == 0 and _loss == 100.0 and _avg is None, (_avg, _loss, _recv)
+assert m.parse_ping_output("", 10) == (None, 100.0, 0)
+print("VG_PING_LOSS_OK")
+# TCP 回退真行为：本地监听口连得通（3 次全成）、关掉后全失败
+_lsrv = _sock.socket()
+_lsrv.bind(("127.0.0.1", 0)); _lsrv.listen(3)
+_lport = _lsrv.getsockname()[1]
+_avg, _loss, _ok = m.run_tcp("127.0.0.1", _lport)
+assert _ok == 3 and _avg is not None and _loss == 0.0, (_avg, _loss, _ok)
+_lsrv.close()
+_avg, _loss, _ok = m.run_tcp("127.0.0.1", _lport)
+assert _ok == 0 and _avg is None and _loss == 100.0, (_avg, _loss, _ok)
+print("VG_TCP_PROBE_OK")
+_real_rp, _real_rt = m.run_ping, m.run_tcp
+try:
+    _pn = {"ip": "203.0.113.60", "hostname": "probe-x",
+           "_remote": ("203.0.113.60", 1194, "udp"), "_ovpn": ""}
+    m.run_ping = lambda ip: _PING_OK
+    _r = m.measure_latency(_pn)
+    assert _r == {"latency_ms": 14.5, "loss_pct": 0.0}, _r
+    print("VG_PROBE_PING_OK")
+    m.run_ping = lambda ip: _PING_DEAD
+    m.run_tcp = lambda h, p: (33.0, 0.0, 3)
+    _r = m.measure_latency(_pn)
+    assert _r == {"latency_ms": 33.0, "loss_pct": 0.0}, _r
+    print("VG_PROBE_TCP_OK")
+    m.run_tcp = lambda h, p: (None, 100.0, 0)
+    assert m.measure_latency(_pn) is None
+    print("VG_PROBE_DEAD_OK")
+    m.run_ping = lambda ip: _PING_OK if ip.endswith(".60") else _PING_DEAD
+    _ns = [dict(_pn), dict(_pn, ip="203.0.113.61",
+                            _remote=("203.0.113.61", 1194, "udp"))]
+    _alive = m.probe_latencies(_ns)
+    assert [x["ip"] for x in _alive] == ["203.0.113.60"] and _alive[0]["latency_ms"] == 14.5
+    print("VG_PROBE_POOL_OK")
+finally:
+    m.run_ping, m.run_tcp = _real_rp, _real_rt
+# --- 坏名单（隧道级假活）：冷却内命中、到期释放、落盘读回剔过期、mark_bad 剔池 ---
+_bdir = tempfile.mkdtemp()
+_bpath = os.path.join(_bdir, "bad_nodes.json")
+_now = 1700000000.0
+_bad = {"203.0.113.70": {"ts": _now - 60, "reason": "假活"},
+        "203.0.113.71": {"ts": _now - m.BAD_NODE_COOLDOWN - 1, "reason": "过期"}}
+assert m.is_bad_node(_bad, "203.0.113.70", now=_now) is True
+assert m.is_bad_node(_bad, "203.0.113.71", now=_now) is False
+assert m.is_bad_node(_bad, "203.0.113.72", now=_now) is False
+m.save_bad_nodes(_bad, _bpath)
+_loaded = m.load_bad_nodes(_bpath, now=_now)
+assert "203.0.113.70" in _loaded and "203.0.113.71" not in _loaded
+print("VG_BADNODES_OK")
+_real_bp = m.BAD_NODES_PATH
+m.BAD_NODES_PATH = _bpath
+try:
+    _g3 = m.Gateway()
+    _g3.pool = [{"ip": "203.0.113.80"}, {"ip": "203.0.113.81"}]
+    _g3.candidates = list(_g3.pool)
+    _g3.mark_bad("203.0.113.80", "出口校验失败")
+    assert [n["ip"] for n in _g3.pool] == ["203.0.113.81"]
+    assert [n["ip"] for n in _g3.candidates] == ["203.0.113.81"]
+    _disk = json.load(open(_bpath))
+    assert "203.0.113.80" in _disk and _disk["203.0.113.80"]["reason"] == "出口校验失败"
+    print("VG_MARKBAD_OK")
+finally:
+    m.BAD_NODES_PATH = _real_bp
+# --- 刷新管线集成：住宅过滤 -> 高风险档过滤 -> 坏名单 -> 探活，逐层各剔一个 ---
+_real_cs, _real_fn, _real_lt, _real_pl = (m.clean_score, m.fetch_nodes,
+                                          m.lookup_types, m.probe_latencies)
+try:
+    m.clean_score = lambda t: 30 if (t or {}).get("isp") == "RISKY" else _real_cs(t)
+    _fnodes = [
+        {"hostname": "good", "ip": "203.0.113.90", "score": 10, "speed": 100, "country_code": "JP", "config_b64": ""},
+        {"hostname": "risky", "ip": "203.0.113.91", "score": 99, "speed": 100, "country_code": "JP", "config_b64": ""},
+        {"hostname": "dead", "ip": "203.0.113.92", "score": 99, "speed": 100, "country_code": "JP", "config_b64": ""},
+        {"hostname": "badlisted", "ip": "203.0.113.93", "score": 99, "speed": 100, "country_code": "JP", "config_b64": ""},
+        {"hostname": "kr-good", "ip": "203.0.113.94", "score": 99, "speed": 100, "country_code": "KR", "config_b64": ""},
+    ]
+    _ftypes = {
+        "203.0.113.90": dict(RES_FULL),
+        "203.0.113.91": dict(RES_FULL, isp="RISKY"),
+        "203.0.113.92": dict(RES_FULL),
+        "203.0.113.93": dict(RES_FULL),
+        "203.0.113.94": dict(RES_FULL),
+    }
+    def _fake_probe(pool):
+        _out = []
+        for n in pool:
+            if n["hostname"] == "dead":
+                continue
+            n["latency_ms"] = 10.0 if n["hostname"] == "good" else 20.0
+            n["loss_pct"] = 0.0
+            _out.append(n)
+        return _out
+    m.fetch_nodes = lambda: _fnodes
+    m.lookup_types = lambda ips, cache: _ftypes
+    m.probe_latencies = _fake_probe
+    _g4 = m.Gateway()
+    _g4.settings = {"country": "JP", "port": 17928, "enabled": True}
+    _g4.bad = {"203.0.113.93": {"ts": _time.time(), "reason": "假活"}}
+    _g4.refresh_nodes()
+    assert sorted(n["hostname"] for n in _g4.pool) == ["good", "kr-good"], [n["hostname"] for n in _g4.pool]
+    assert [n["hostname"] for n in _g4.candidates] == ["good"]
+    print("VG_REFRESH_PIPE_OK")
+finally:
+    m.clean_score, m.fetch_nodes, m.lookup_types, m.probe_latencies = _real_cs, _real_fn, _real_lt, _real_pl
+# --- ensure_tunnel 假活：握手过、出口连查两次都失败 -> 记坏名单并换下一个（此处无下一个） ---
+_real_ce = m.check_exit
+m.check_exit = lambda dev: None
+try:
+    class _FakeTunnel:
+        def __init__(self): self.dev = None; self.node = None; self.proc = None
+        def start(self, node): self.dev = "tun9"; self.node = node; return True
+        def stop(self): self.dev = None; self.node = None
+    _g5 = m.Gateway()
+    _g5.settings = {"country": "JP", "port": 17928, "enabled": True}
+    _g5.bad = {}
+    _g5.pool = [{"hostname": "fake-alive", "ip": "203.0.113.95", "country_code": "JP"}]
+    _g5.candidates = list(_g5.pool)
+    _g5.tunnel = _FakeTunnel()
+    assert _g5.ensure_tunnel() is False
+    assert "203.0.113.95" in _g5.bad and _g5.pool == [] and _g5.candidates == []
+    print("VG_ENSURE_FAKEALIVE_OK")
+finally:
+    m.check_exit = _real_ce
+# --- Scamalytics：响应解析（官方 v3 嵌套形状/扁平兼容/错误与越界拒绝） ---
+assert m.scamalytics_parse({"scamalytics": {"status": "ok", "scamalytics_score": 6, "scamalytics_risk": "low"}}) == {"fraud_score": 6, "risk": "low"}
+assert m.scamalytics_parse({"scamalytics": {"status": "ok", "scamalytics_score": 100}})["fraud_score"] == 100
+assert m.scamalytics_parse({"ip": "1.2.3.4", "score": "85", "risk": "high"}) == {"fraud_score": 85, "risk": "high"}
+assert m.scamalytics_parse({"scamalytics": {"status": "error", "scamalytics_score": 6}}) is None
+assert m.scamalytics_parse({"scamalytics": {"status": "ok", "scamalytics_score": 101}}) is None
+assert m.scamalytics_parse({"scamalytics": {"status": "ok", "scamalytics_score": True}}) is None
+assert m.scamalytics_parse({"foo": 1}) is None and m.scamalytics_parse(None) is None
+print("VG_SCAM_PARSE_OK")
+# --- Scamalytics：凭据热读（两行制；缺失/不完整 = 功能关闭） ---
+import time as _st
+_td = tempfile.mkdtemp()
+_kp = os.path.join(_td, "scamalytics.key")
+assert m.load_scamalytics_credentials(_kp) is None
+with open(_kp, "w") as f: f.write("onlyuser\n")
+assert m.load_scamalytics_credentials(_kp) is None
+with open(_kp, "w") as f: f.write("user1\nkey1\n")
+assert m.load_scamalytics_credentials(_kp) == ("user1", "key1")
+print("VG_SCAM_CREDS_OK")
+# --- Scamalytics：缓存 TTL 命中不查、过期重查、每轮新查上限 10、失败置 null 不缓存、落盘可重读 ---
+_now = 1700000000.0
+_cp = os.path.join(_td, "scamalytics_cache.json")
+_cache = {
+    "10.0.0.1": {"fraud_score": 10, "risk": "low", "checked_at": _now - 3600},
+    "10.0.0.2": {"fraud_score": 20, "risk": "low", "checked_at": _now - 8 * 24 * 3600},
+}
+_calls = []
+def _fake_q(ip, creds):
+    _calls.append(ip)
+    if ip == "10.0.0.3":
+        return None
+    return {"fraud_score": 80, "risk": "high"}
+_snodes = ([{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}, {"ip": "10.0.0.3"}]
+           + [{"ip": "10.0.1.%d" % i} for i in range(10)])
+_nq = m.enrich_scamalytics(_snodes, ("u", "k"), _cache, now=_now, query_fn=_fake_q, cache_path=_cp)
+assert _nq == 10 and len(_calls) == 10 and "10.0.0.1" not in _calls, _calls
+assert _snodes[0]["ext_fraud"] == 10 and _snodes[0]["ext_clean"] == 90
+assert _snodes[1]["ext_fraud"] == 80 and _snodes[1]["ext_clean"] == 20
+assert _snodes[2]["ext_fraud"] is None and _snodes[2]["ext_clean"] is None
+assert _snodes[-1]["ext_fraud"] is None and _snodes[-2]["ext_fraud"] is None
+_re = m.load_scamalytics_cache(_cp)
+assert _re["10.0.0.2"]["fraud_score"] == 80 and _re["10.0.0.2"]["checked_at"] == _now
+assert "10.0.0.3" not in _re
+print("VG_SCAM_ENRICH_OK")
+# --- Scamalytics：fraud >= 50 过滤判定；榜单条目带 ext 字段、节点无 ext 键则条目零变化 ---
+assert m.ext_fraud_blocked({"ext_fraud": 50}) and m.ext_fraud_blocked({"ext_fraud": 99})
+assert not m.ext_fraud_blocked({"ext_fraud": 49})
+assert not m.ext_fraud_blocked({"ext_fraud": None}) and not m.ext_fraud_blocked({})
+_en = [{"hostname": "x", "ip": "10.9.9.1", "score": 5, "speed": 100, "country_code": "JP",
+        "latency_ms": 10.0, "loss_pct": 0.0, "ext_fraud": 5, "ext_clean": 95},
+       {"hostname": "y", "ip": "10.9.9.2", "score": 5, "speed": 100, "country_code": "JP",
+        "latency_ms": 20.0, "loss_pct": 0.0}]
+_erk = m.pool_ranking(_en, {}, pref_country="JP")
+assert _erk[0]["ext_fraud"] == 5 and _erk[0]["ext_clean"] == 95
+assert "ext_fraud" not in _erk[1] and "ext_clean" not in _erk[1]
+print("VG_SCAM_RANKING_OK")
+# --- Scamalytics：刷新管线接入——配 Key 时 fraud>=50 被剔、其余带 ext 字段；无 Key 时整段跳过零变化 ---
+_real_cred, _real_sq = m.load_scamalytics_credentials, m.scamalytics_query
+_real_scp = m.SCAMALYTICS_CACHE_PATH
+m.SCAMALYTICS_CACHE_PATH = os.path.join(_td, "pipe_cache.json")
+def _probe2(pool):
+    for n in pool:
+        n["latency_ms"] = 10.0; n["loss_pct"] = 0.0
+    return pool
+try:
+    m.fetch_nodes = lambda: [
+        {"hostname": "scam-good", "ip": "203.0.113.96", "score": 10, "speed": 100, "country_code": "JP", "config_b64": ""},
+        {"hostname": "scam-bad", "ip": "203.0.113.97", "score": 10, "speed": 100, "country_code": "JP", "config_b64": ""},
+    ]
+    m.lookup_types = lambda ips, cache: {"203.0.113.96": dict(RES_FULL), "203.0.113.97": dict(RES_FULL)}
+    m.probe_latencies = _probe2
+    m.load_scamalytics_credentials = lambda path=None: ("u", "k")
+    m.scamalytics_query = lambda ip, creds, timeout=None: {"fraud_score": 90, "risk": "high"} if ip.endswith(".97") else {"fraud_score": 5, "risk": "low"}
+    _g6 = m.Gateway()
+    _g6.settings = {"country": "JP", "port": 17928, "enabled": True}
+    _g6.scam_cache = {}
+    _g6.refresh_nodes()
+    assert [n["hostname"] for n in _g6.pool] == ["scam-good"], [n["hostname"] for n in _g6.pool]
+    assert _g6.pool[0]["ext_fraud"] == 5 and _g6.pool[0]["ext_clean"] == 95
+    print("VG_SCAM_PIPE_OK")
+    m.load_scamalytics_credentials = lambda path=None: None
+    _g7 = m.Gateway()
+    _g7.settings = {"country": "JP", "port": 17928, "enabled": True}
+    _g7.refresh_nodes()
+    assert len(_g7.pool) == 2 and all("ext_fraud" not in n for n in _g7.pool)
+    print("VG_SCAM_OFF_OK")
+finally:
+    m.load_scamalytics_credentials, m.scamalytics_query = _real_cred, _real_sq
+    m.SCAMALYTICS_CACHE_PATH = _real_scp
+    m.fetch_nodes, m.lookup_types, m.probe_latencies = _real_fn, _real_lt, _real_pl
 PYEOF
 PYTHONDONTWRITEBYTECODE=1 python3 /tmp/vpngate-unit.py >/tmp/vps-tools-vpngate-unit.out 2>&1
 check "单测 .ovpn 过滤：危险指令被剥、正常指令与内联块保留、强制两项各一份" "grep -q VG_SANITIZE_OK /tmp/vps-tools-vpngate-unit.out"
@@ -1108,6 +1511,41 @@ check "单测 SOCKS 域名路径：首个地址失败按序试下一个" "grep -
 check "单测 隧道判活：死进程被识别（不认对象存在）" "grep -q VG_TUNNEL_ALIVE_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 健康检查：确凿死亡冷却期内立即漂移" "grep -q VG_HEALTH_DEAD_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 健康检查：活着但国家不符冷却期内不漂移只累加" "grep -q VG_HEALTH_WRONG_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 手动切换：目标不在池忽略且信号文件删除" "grep -q VG_SWITCH_MISS_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 手动切换：在池节点连接成功且驻留落位" "grep -q VG_SWITCH_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 手动切换：驻留节点跨偏好国家不判坏、解除后恢复" "grep -q VG_SWITCH_RESIDENT_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 手动切换：连接失败回落自动选择且不驻留" "grep -q VG_SWITCH_FALLBACK_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 节点解析带 Ping 延迟" "grep -q VG_PARSE_PING_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 清洁度评分（重扣/关键词/mobile 加分/钳顶）" "grep -q VG_CLEAN_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 清洁度分档边界（80/50 含下限）" "grep -q VG_CLEAN_TIER_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 候选排序新口径（实测延迟优先、同延迟比清洁分）" "grep -q VG_ORDER_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 扁平榜单：偏好国在前/国家内延迟序/字段完整" "grep -q VG_RANKING_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 榜单每国上限 20 条" "grep -q VG_RANKING_LIMIT_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 榜单总量上限 100 条" "grep -q VG_RANKING_TOTAL_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 status 带池刷新时间与榜单" "grep -q VG_STATUS_FIELDS_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 手动刷新信号：触发一次且删文件、日志留痕" "grep -q VG_REFRESH_REQ_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 ping 输出解析（10 次平均/汇总丢包）" "grep -q VG_PING_PARSE_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 ping 部分丢包与全丢解析" "grep -q VG_PING_LOSS_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 TCP 回退探活真行为（通/断）" "grep -q VG_TCP_PROBE_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 实测走 ICMP 平均（不回退）" "grep -q VG_PROBE_PING_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 ICMP 全丢回退 TCP 计时" "grep -q VG_PROBE_TCP_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 ICMP+TCP 都不通判探活失败" "grep -q VG_PROBE_DEAD_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 并发探活：存活带延迟、死者剔除" "grep -q VG_PROBE_POOL_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 坏名单冷却命中/到期释放/落盘剔过期" "grep -q VG_BADNODES_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 mark_bad 落盘且立即剔池" "grep -q VG_MARKBAD_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 刷新管线逐层过滤（高风险/坏名单/探活）" "grep -q VG_REFRESH_PIPE_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 ensure 遇假活记坏名单并放弃该节点" "grep -q VG_ENSURE_FAKEALIVE_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 Scamalytics 响应解析（嵌套/扁平/错误/越界）" "grep -q VG_SCAM_PARSE_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 Scamalytics 凭据热读（两行制/缺失即关）" "grep -q VG_SCAM_CREDS_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 Scamalytics 缓存 TTL/每轮上限 10/失败不缓存/落盘" "grep -q VG_SCAM_ENRICH_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 Scamalytics 过滤判定与榜单 ext 字段（无键零变化）" "grep -q VG_SCAM_RANKING_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 Scamalytics 管线接入（fraud>=50 剔除）" "grep -q VG_SCAM_PIPE_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 Scamalytics 无 Key 关闭态零变化" "grep -q VG_SCAM_OFF_OK /tmp/vps-tools-vpngate-unit.out"
+check "守护进程 Scamalytics 端点与配额常量（静态）" "grep -q 'api11.scamalytics.com' lib/vpngate.py && grep -q 'SCAMALYTICS_MAX_NEW_PER_REFRESH = 10' lib/vpngate.py && grep -q 'SCAMALYTICS_CACHE_TTL' lib/vpngate.py"
+check "Scamalytics 写 key 函数保留（0600/静默读入），菜单已无此项" "grep -q 'vpngate_set_scamalytics' lib/vpngate.sh && grep -q 'scamalytics.key' lib/vpngate.sh && grep -q 'chmod 600' lib/vpngate.sh && grep -q 'read -rsp' lib/vpngate.sh && ! grep -q 'vpngate_set_scamalytics; pause' lib/vpngate.sh"
+check "守护进程有实测探活与坏名单（静态）" "grep -q 'def parse_ping_output' lib/vpngate.py && grep -q 'def probe_latencies' lib/vpngate.py && grep -q 'BAD_NODES_PATH' lib/vpngate.py && grep -q 'PING_COUNT = 10' lib/vpngate.py"
+check "守护进程主循环每 tick 检查手动刷新信号" "grep -q 'self.handle_refresh_request()' lib/vpngate.py"
+check "守护进程清洁度权重为常量且 asname 已进查询字段" "grep -q 'CLEAN_PENALTY_PROXY' lib/vpngate.py && grep -q 'asname' lib/vpngate.py"
 check "主循环判活走 alive() 而非对象存在" "grep -q 'if not self.tunnel.alive():' lib/vpngate.py && ! grep -q 'if not self.tunnel.proc:' lib/vpngate.py"
 # 脚本侧干跑：安装写 settings/state、改国家、改端口（DRY_RUN，不碰 systemd 与系统目录）
 ( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-vpngate VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-vpngate-backup VPS_TOOLS_LOG=/tmp/vps-tools-vpngate.log
@@ -1148,8 +1586,10 @@ check "干跑 --help 带 vpngate" "bash vps-tools.sh --help | grep -q vpngate"
 check "接线函数齐全（xray/hy2/vpngate 三侧）" "grep -q '^xray_vpngate_apply()' lib/xray.sh && grep -q '^hy2_vpngate_apply()' lib/hysteria2.sh && grep -q '^vpngate_apply()' lib/vpngate.sh && grep -q '^vpngate_route_all_set()' lib/vpngate.sh"
 check "逐条规则已回退干净（无 rules/规则引擎/ACL 表达式映射）" "! grep -q 'rules\.json' lib/vpngate.sh lib/xray.sh lib/hysteria2.sh && ! grep -q 'vpngate_rules_engine' lib/vpngate.sh && ! grep -q 'suffix(' lib/hysteria2.sh && ! grep -q 'vpngate_rules_menu' lib/vpngate.sh"
 check "接线不带 sniffing（全量靠入站兜底路由、域名走 SOCKS 远端解析）" "! grep -q '\"sniffing\"' lib/xray.sh"
-check "route_all 投影与菜单开关齐全" "grep -q 'route_all' lib/vpngate.sh && grep -q '全部流量走住宅出口' lib/vpngate.sh && grep -q '8) vpngate_route_all_toggle' lib/vpngate.sh"
-check "Hy2 接线无直连兜底（隧道断了宁可失败不回落）" "grep -q 'outbound: vpngate' lib/hysteria2.sh && ! grep -q 'outbound: direct' lib/hysteria2.sh"
+check "route_all 投影与唯一写入口齐全，菜单已无拨动项" "grep -q 'route_all' lib/vpngate.sh && grep -q '全部流量走住宅出口' lib/vpngate.sh && grep -q '^vpngate_route_all_set()' lib/vpngate.sh && ! grep -q 'vpngate_route_all_toggle; pause' lib/vpngate.sh"
+check "管理菜单只留部署类项（CLI 只部署：无国家/开关/填 Key 入口）" "grep -q 'echo \"5) 改 SOCKS 端口\"' lib/vpngate.sh && grep -q 'echo \"7) 安装网页控制台\"' lib/vpngate.sh && grep -q 'echo \"8) 卸载网页控制台\"' lib/vpngate.sh && ! grep -q '改出口国家' lib/vpngate.sh && ! grep -q '点此开' lib/vpngate.sh && ! grep -q '点此关' lib/vpngate.sh && ! grep -q '设置 Scamalytics' lib/vpngate.sh && ! grep -q 'vpngate_set_country; pause' lib/vpngate.sh"
+check "Hy2 直连只作本机公网 IP 豁免（带 cidr match、非兜底）" "grep -q 'outbound: vpngate' lib/hysteria2.sh && grep -q 'outbound: direct' lib/hysteria2.sh && grep -q 'match: cidr' lib/hysteria2.sh"
+check "管理面豁免：vpngate_apply 开态取 public_ip 并下传两核心" "grep -q 'public_ip' lib/vpngate.sh && grep -q 'xray_vpngate_apply \"\$mode\" \"\$port\" \"\$self_ip\"' lib/vpngate.sh && grep -q 'hy2_vpngate_apply \"\$mode\" \"\$port\" \"\$self_ip\"' lib/vpngate.sh"
 # 开关存储：settings.json 的 route_all 默认 false、set 写入口同步 state+settings、其他设置改动不丢这个键
 ( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-gw2a VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-gw2a-backup VPS_TOOLS_LOG=/tmp/vps-tools-gw2a.log
   rm -rf /tmp/vps-tools-gw2a /tmp/vps-tools-gw2a-backup; mkdir -p /tmp/vps-tools-gw2a
@@ -1203,6 +1643,12 @@ if mine:
     print("VG_CATCH_NET=" + str(mine[0].get("network")))
     print("VG_CATCH_TAGS=" + ",".join(sorted(mine[0].get("inboundTag") or [])))
     print("VG_CATCH_FIRST=" + ("1" if rules and rules[0].get("outboundTag") == tag else "0"))
+ex = [r for r in rules if r.get("outboundTag") == "direct" and r.get("ip")]
+print("VG_EXEMPT_N=" + str(len(ex)))
+if ex:
+    print("VG_EXEMPT_IP=" + str(ex[0].get("ip")))
+    print("VG_EXEMPT_FIRST=" + ("1" if rules and rules[0] is ex[0] else "0"))
+    print("VG_EXEMPT_BEFORE_CATCH=" + ("1" if mine and rules.index(ex[0]) < rules.index(mine[0]) else "0"))
 pre = [r for r in rules if r.get("outboundTag") == "blocked"]
 print("VG_PRE=" + ("1" if pre else "0"))
 vl = [ib for ib in (cfg.get("inbounds") or []) if ib.get("protocol") == "vless"]
@@ -1233,6 +1679,7 @@ VGXPYEOF
 }
 JSON
   sha0=$(sha256sum "$XRAY_CONFIG" | cut -d' ' -f1)
+  set_state public_ip 203.0.113.9
   set_state vpngate_enabled 0; set_state vpngate_route_all 1
   vpngate_apply >/dev/null
   sha1=$(sha256sum "$XRAY_CONFIG" | cut -d' ' -f1)
@@ -1255,10 +1702,11 @@ JSON
 check "Xray 红线：网关未启用时（route_all 开）配置逐字节不变" "grep -q OFF_DISABLED_OK /tmp/vps-tools-gw2b.out"
 check "Xray 红线：route_all 关时（网关启用）配置逐字节不变" "grep -q OFF_SWITCH_OK /tmp/vps-tools-gw2b.out"
 check "Xray 接线：vpngate-out 出站唯一且指向 127.0.0.1:17928" "grep -q '^VG_OUT_N=1$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_OUT_ADDR=127.0.0.1:17928$' /tmp/vps-tools-gw2b-on.inspect"
-check "Xray 接线：兜底规则唯一、tcp,udp、覆盖两入站且排最前" "grep -q '^VG_CATCH_N=1$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_CATCH_NET=tcp,udp$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_CATCH_TAGS=trojan-x-in,vless-in$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_CATCH_FIRST=1$' /tmp/vps-tools-gw2b-on.inspect"
+check "Xray 接线：兜底规则唯一、tcp,udp、覆盖两入站（豁免之后）" "grep -q '^VG_CATCH_N=1$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_CATCH_NET=tcp,udp$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_CATCH_TAGS=trojan-x-in,vless-in$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_EXEMPT_BEFORE_CATCH=1$' /tmp/vps-tools-gw2b-on.inspect"
+check "Xray 接线：本机公网 IP 豁免唯一、/32、排最前" "grep -q '^VG_EXEMPT_N=1$' /tmp/vps-tools-gw2b-on.inspect && grep -q \"^VG_EXEMPT_IP=\\['203.0.113.9/32'\\]$\" /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_EXEMPT_FIRST=1$' /tmp/vps-tools-gw2b-on.inspect"
 check "Xray 接线：VLESS 补 tag vless-in、既有规则保留" "grep -q '^VG_VLESS_TAG=vless-in$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_PRE=1$' /tmp/vps-tools-gw2b-on.inspect"
 check "Xray 接线：重复 apply 幂等（字节不变）" "grep -q IDEMPOTENT_OK /tmp/vps-tools-gw2b.out"
-check "Xray 撤线：出站/兜底规则/VLESS tag 全清、既有规则保留" "grep -q '^VG_OUT_N=0$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_CATCH_N=0$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_VLESS_TAG=$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_PRE=1$' /tmp/vps-tools-gw2b-off.inspect"
+check "Xray 撤线：出站/兜底规则/豁免/VLESS tag 全清、既有规则保留" "grep -q '^VG_OUT_N=0$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_CATCH_N=0$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_EXEMPT_N=0$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_VLESS_TAG=$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_PRE=1$' /tmp/vps-tools-gw2b-off.inspect"
 # Hy2 接线（非干跑真写临时配置，systemctl 与 hysteria 本体打桩；fixture 照安装模板：绑定 listen + 微软伪装 + Salamander）
 vg_hy2_inspect() { # vg_hy2_inspect <config.yaml> <输出文件>：打印 vpngate 出站/ACL 兜底与既有设置落点
   python3 - "$1" > "$2" <<'VGHYPYEOF'
@@ -1276,8 +1724,10 @@ if vg:
     print("HY_OUT_ADDR=" + str((vg[0].get("socks5") or {}).get("addr")))
 rules = ((c.get("acl") or {}).get("rules")) or []
 print("HY_RULES_N=" + str(len(rules)))
-print("HY_CATCH=" + (str(rules[0].get("outbound")) if rules else ""))
-print("HY_CATCH_MATCH=" + (str(rules[0].get("match")) if rules else ""))
+print("HY_EXEMPT=" + (str(rules[0].get("outbound")) if len(rules) > 1 else ""))
+print("HY_EXEMPT_MATCH=" + (str(rules[0].get("match")) if len(rules) > 1 else ""))
+print("HY_CATCH=" + (str(rules[-1].get("outbound")) if rules else ""))
+print("HY_CATCH_MATCH=" + (str(rules[-1].get("match")) if rules else ""))
 print("HY_AUTHPW=" + str((c.get("auth") or {}).get("password")))
 print("HY_MASQ=" + str(((c.get("masquerade") or {}).get("proxy") or {}).get("url")))
 print("HY_OBFSPW=" + str(((c.get("obfs") or {}).get("salamander") or {}).get("password")))
@@ -1332,6 +1782,7 @@ obfs:
     password: 'obfspw123456'
 YAML
   set_state hy2_obfs_enabled 1
+  set_state public_ip 203.0.113.9
   sha0=$(sha256sum "$HY2_CONFIG" | cut -d' ' -f1)
   set_state vpngate_enabled 1; set_state vpngate_route_all 0
   vpngate_apply >/dev/null
@@ -1350,7 +1801,7 @@ YAML
 ) >/tmp/vps-tools-gw2c.out 2>&1
 check "Hy2 红线：route_all 关时 apply 后配置逐字节不变" "grep -q OFF_SWITCH_OK /tmp/vps-tools-gw2c.out"
 check "Hy2 接线：vpngate 出站唯一且指向 127.0.0.1:17928" "grep -q '^HY_OUT_N=1$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_OUT_ADDR=127.0.0.1:17928$' /tmp/vps-tools-gw2c-on.inspect"
-check "Hy2 接线：默认出口为 vpngate（acl 单条无 match 兜底）" "grep -q '^HY_RULES_N=1$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_CATCH=vpngate$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_CATCH_MATCH=None$' /tmp/vps-tools-gw2c-on.inspect"
+check "Hy2 接线：acl 两条——公网 IP 豁免（direct + cidr）在前、无 match 兜底指向 vpngate 在后" "grep -q '^HY_RULES_N=2$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_EXEMPT=direct$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_EXEMPT_MATCH=cidr(\"203.0.113.9/32\")$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_CATCH=vpngate$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_CATCH_MATCH=None$' /tmp/vps-tools-gw2c-on.inspect"
 check "Hy2 接线：既有设置全保留（密码/伪装/混淆/绑定 listen）" "grep -q '^HY_AUTHPW=hy2pw123456$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_MASQ=https://www.microsoft.com$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_OBFSPW=obfspw123456$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_LISTEN=10.0.0.173:30443$' /tmp/vps-tools-gw2c-on.inspect"
 check "Hy2 接线：重复 apply 幂等（字节不变）" "grep -q IDEMPOTENT_OK /tmp/vps-tools-gw2c.out"
 check "Hy2 撤线：outbounds/acl 全清、既有设置仍保留" "grep -q '^HY_OUT_N=0$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_RULES_N=0$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_AUTHPW=hy2pw123456$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_MASQ=https://www.microsoft.com$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_OBFSPW=obfspw123456$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_LISTEN=10.0.0.173:30443$' /tmp/vps-tools-gw2c-off.inspect"
@@ -1461,6 +1912,7 @@ obfs:
     password: 'obfspw123456'
 YAML
   set_state hy2_obfs_enabled 1
+  set_state public_ip 203.0.113.9
   set_state vpngate_enabled 1; set_state vpngate_route_all 1
   vpngate_apply >/dev/null; echo "APPLY_RC=$?"
   vg_xray_inspect "$XRAY_CONFIG" /tmp/vps-tools-gw2e-xray.inspect
@@ -1473,6 +1925,7 @@ YAML
 ) >/tmp/vps-tools-gw2e.out 2>&1
 check "原生闸在场：apply 返回成功" "grep -q '^APPLY_RC=0$' /tmp/vps-tools-gw2e.out"
 check "原生闸在场：接线照样落点（Xray 出站 + Hy2 出站都在）" "grep -q '^VG_OUT_N=1$' /tmp/vps-tools-gw2e-xray.inspect && grep -q '^HY_OUT_N=1$' /tmp/vps-tools-gw2e-hy2.inspect"
+check "原生闸在场：公网 IP 豁免照样落点（Xray 规则 + Hy2 acl 第一条）" "grep -q '^VG_EXEMPT_N=1$' /tmp/vps-tools-gw2e-xray.inspect && grep -q '^HY_EXEMPT=direct$' /tmp/vps-tools-gw2e-hy2.inspect"
 check "Xray 闸真被执行：桩收到 run -test 且临时文件带 .json 后缀" "grep -qE 'run -test -config [^ ]*\.json' /tmp/vps-tools-gw2e/stub.log"
 check "Hy2 探针真被执行：桩收到 server 实起、且没走 acl" "grep -q '^HY2 server -c ' /tmp/vps-tools-gw2e/stub.log && ! grep -q '^HY2 acl' /tmp/vps-tools-gw2e/stub.log"
 check "Hy2 探针真被执行：桩收到的探针配置带 .yaml 后缀（桩已学扩展名判格式，无后缀会被 APPLY_RC 等断言测出）" "grep -qE '^HY2 server -c [^ ]*\.yaml' /tmp/vps-tools-gw2e/stub.log"
@@ -1499,6 +1952,7 @@ masquerade:
     rewriteHost: true
 YAML
   set_state hy2_obfs_enabled 0
+  set_state public_ip 203.0.113.9
   set_state vpngate_enabled 1; set_state vpngate_route_all 1
   sha0=$(sha256sum "$HY2_CONFIG" | cut -d' ' -f1)
   rc=0; vpngate_apply >/dev/null || rc=$? # 子壳带 set -e（lib/core.sh），失败调用必须用 || 接住，否则断言行跑不到
@@ -1527,7 +1981,7 @@ check "四条写路径（模板/heal/trojanx/接线变换）都经 xray_json_dum
   systemctl() { return 0; }
   xray_json_dump /tmp/vps-tools-ser21a/fixture.json /tmp/vps-tools-ser21a/canon.json && cmp -s /tmp/vps-tools-ser21a/fixture.json /tmp/vps-tools-ser21a/canon.json && echo RT_CANON_OK || echo RT_CANON_BAD
   sha_fx=$(sha256sum /tmp/vps-tools-ser21a/fixture.json | cut -d' ' -f1)
-  xray_vpngate_apply on 17928 >/dev/null
+  xray_vpngate_apply on 17928 203.0.113.9 >/dev/null
   vg_xray_inspect "$XRAY_CONFIG" /tmp/vps-tools-ser21a-on.inspect
   sha_on=$(sha256sum "$XRAY_CONFIG" | cut -d' ' -f1)
   [[ "$sha_on" != "$sha_fx" ]] && echo RT_ON_CHANGED_OK || echo RT_ON_CHANGED_BAD
@@ -1535,7 +1989,7 @@ check "四条写路径（模板/heal/trojanx/接线变换）都经 xray_json_dum
   cmp -s /tmp/vps-tools-ser21a/fixture.json "$XRAY_CONFIG" && echo RT_PLAIN_OK || echo RT_PLAIN_BAD
 ) >/tmp/vps-tools-ser21a.out 2>&1
 check "round trip（纯 VLESS）：模板产物本身即统一序列化格式" "grep -q RT_CANON_OK /tmp/vps-tools-ser21a.out"
-check "round trip（纯 VLESS）：接线开真改动且落点对（出站+兜底、只覆盖 vless-in）" "grep -q RT_ON_CHANGED_OK /tmp/vps-tools-ser21a.out && grep -q '^VG_OUT_N=1$' /tmp/vps-tools-ser21a-on.inspect && grep -q '^VG_CATCH_N=1$' /tmp/vps-tools-ser21a-on.inspect && grep -q '^VG_CATCH_TAGS=vless-in$' /tmp/vps-tools-ser21a-on.inspect"
+check "round trip（纯 VLESS）：接线开真改动且落点对（出站+兜底+豁免、只覆盖 vless-in）" "grep -q RT_ON_CHANGED_OK /tmp/vps-tools-ser21a.out && grep -q '^VG_OUT_N=1$' /tmp/vps-tools-ser21a-on.inspect && grep -q '^VG_CATCH_N=1$' /tmp/vps-tools-ser21a-on.inspect && grep -q '^VG_CATCH_TAGS=vless-in$' /tmp/vps-tools-ser21a-on.inspect && grep -q '^VG_EXEMPT_N=1$' /tmp/vps-tools-ser21a-on.inspect"
 check "round trip（纯 VLESS）：开->关后与模板逐字节一致" "grep -q RT_PLAIN_OK /tmp/vps-tools-ser21a.out"
 # 形态二：trojan-x 开的模板（密码带特殊字符，顺带验 JSON 转义往返不丢字节）
 ( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-ser21b VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-ser21b-backup VPS_TOOLS_LOG=/tmp/vps-tools-ser21b.log
@@ -1552,14 +2006,461 @@ check "round trip（纯 VLESS）：开->关后与模板逐字节一致" "grep -q
   XRAY_BIN=/tmp/vps-tools-ser21b/xray-stub; printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
   systemctl() { return 0; }
   xray_json_dump /tmp/vps-tools-ser21b/fixture.json /tmp/vps-tools-ser21b/canon.json && cmp -s /tmp/vps-tools-ser21b/fixture.json /tmp/vps-tools-ser21b/canon.json && echo RT_CANON_OK || echo RT_CANON_BAD
-  xray_vpngate_apply on 17928 >/dev/null
+  xray_vpngate_apply on 17928 203.0.113.9 >/dev/null
   vg_xray_inspect "$XRAY_CONFIG" /tmp/vps-tools-ser21b-on.inspect
   xray_vpngate_apply off 17928 >/dev/null
   cmp -s /tmp/vps-tools-ser21b/fixture.json "$XRAY_CONFIG" && echo RT_TX_OK || echo RT_TX_BAD
 ) >/tmp/vps-tools-ser21b.out 2>&1
 check "round trip（trojan-x 开）：模板产物本身即统一序列化格式" "grep -q RT_CANON_OK /tmp/vps-tools-ser21b.out"
-check "round trip（trojan-x 开）：接线开落点对（兜底覆盖 trojan-x-in 与 vless-in）" "grep -q '^VG_OUT_N=1$' /tmp/vps-tools-ser21b-on.inspect && grep -q '^VG_CATCH_TAGS=trojan-x-in,vless-in$' /tmp/vps-tools-ser21b-on.inspect"
+check "round trip（trojan-x 开）：接线开落点对（兜底覆盖 trojan-x-in 与 vless-in、豁免在）" "grep -q '^VG_OUT_N=1$' /tmp/vps-tools-ser21b-on.inspect && grep -q '^VG_CATCH_TAGS=trojan-x-in,vless-in$' /tmp/vps-tools-ser21b-on.inspect && grep -q '^VG_EXEMPT_N=1$' /tmp/vps-tools-ser21b-on.inspect"
 check "round trip（trojan-x 开）：开->关后与模板逐字节一致" "grep -q RT_TX_OK /tmp/vps-tools-ser21b.out"
+
+# 22. VPNGate 网关第三步（网页控制台）：单用户 allen314 首登强制改密、会话/CSRF/限速；
+# 写操作只许经脚本侧既有入口（route_all 唯一入口桩验、国家/启停真实投影链验）；日志 200 条 + 三类筛选；
+# 通用化（与域名无关：相对跳转、Cookie 不绑 Domain、X-Forwarded-Proto 定 Secure、限速按 X-Forwarded-For 记账）；
+# Scamalytics 网页填 Key（与脚本侧共写同一 scamalytics.key、格式一致、不外泄）+ 脚本管理菜单只留部署类项（CLI 只部署）
+check "控制台 py 语法" "python3 -c \"import ast; ast.parse(open('lib/vpngate_console.py', encoding='utf-8').read())\""
+check "控制台只绑回环且默认端口 17930" "grep -q 'HOST = \"127.0.0.1\"' lib/vpngate_console.py && grep -q 'VPNGATE_CONSOLE_PORT\", \"17930\"' lib/vpngate_console.py && grep -q 'VPNGATE_CONSOLE_DEFAULT_PORT=\"17930\"' lib/vpngate.sh"
+check "控制台无外部资源引用（无 http 字面量）" "! grep -q 'https\?://' lib/vpngate_console.py"
+check "控制台密码只存哈希且带 must_change" "grep -q 'pbkdf2_hmac' lib/vpngate_console.py && grep -q 'must_change' lib/vpngate_console.py && grep -q 'compare_digest' lib/vpngate_console.py"
+check "控制台通用化：认 X-Forwarded-Proto 定 Cookie Secure" "grep -q 'X-Forwarded-Proto' lib/vpngate_console.py && grep -q '; Secure' lib/vpngate_console.py"
+check "控制台通用化：限速按 X-Forwarded-For 首个 IP 记账" "grep -q 'X-Forwarded-For' lib/vpngate_console.py && grep -q '_client_ip' lib/vpngate_console.py"
+check "控制台通用化：Cookie 不绑 Domain" "! grep -q 'Domain=' lib/vpngate_console.py"
+check "控制台有候选池手动刷新入口与信号文件" "grep -q '/api/pool-refresh' lib/vpngate_console.py && grep -q 'refresh.request' lib/vpngate_console.py && grep -q 'pool-refresh-btn' lib/vpngate_console.py"
+check "控制台排名表带清洁度列与刷新时间行" "grep -q '清洁度' lib/vpngate_console.py && grep -q '更新于' lib/vpngate_console.py && grep -q 'pool_refreshed_at' lib/vpngate_console.py"
+check "控制台排名表新列与多选国家过滤器（静态）" "grep -q '实测延迟' lib/vpngate_console.py && grep -q '官方速度' lib/vpngate_console.py && grep -q 'ccf-box' lib/vpngate_console.py && grep -q 'data-cc' lib/vpngate_console.py && grep -q 'pool-cc-filter' lib/vpngate_console.py && grep -q 'fmt_official_speed' lib/vpngate_console.py"
+check "vpngate.sh 有控制台管理与启停写入口" "grep -q '^vpngate_console_install()' lib/vpngate.sh && grep -q '^vpngate_console_uninstall()' lib/vpngate.sh && grep -q '^vpngate_set_enabled()' lib/vpngate.sh && grep -q 'vpngate-console' lib/vpngate.sh"
+check "route_all 写配置应用事件（events.log）" "grep -q 'events.log' lib/vpngate.sh && grep -q 'events.log' lib/vpngate_console.py"
+check "菜单有控制台安装/卸载项" "grep -q '安装网页控制台' lib/vpngate.sh && grep -q '卸载网页控制台' lib/vpngate.sh"
+check "控制台有 Scamalytics 网页填 Key（端点/同文件/掩码/清除）" "grep -q '/api/scamalytics' lib/vpngate_console.py && grep -q '/api/scamalytics-clear' lib/vpngate_console.py && grep -q 'SCAMALYTICS_KEY_PATH' lib/vpngate_console.py && grep -q 'def mask_username' lib/vpngate_console.py && grep -q 'scam-save' lib/vpngate_console.py && grep -q 'scam-clear' lib/vpngate_console.py"
+check "控制台错误槽位在开关行内（紧挨已开/已关、在说明文字之前）" "python3 -c \"
+src = open('lib/vpngate_console.py', encoding='utf-8').read()
+assert src.index('route-err') < src.index('开：经 Xray'), 'route-err 不在开关行内'
+assert src.index('enabled-err') < src.index('停用后隧道拆除'), 'enabled-err 不在开关行内'
+assert src.index('country-err') < src.index('country-note'), 'country-err 不紧挨选择器'
+\""
+check "控制台轮询成功自动清全部错误槽（clearAllErrs 接入 pollBadge）" "grep -q 'function clearAllErrs' lib/vpngate_console.py && grep -q 'clearAllErrs();' lib/vpngate_console.py && grep -q 'querySelectorAll' lib/vpngate_console.py"
+check "控制台轮询失败不停摆（间隔轮询保留）" "grep -q 'setInterval(pollBadge,10000)' lib/vpngate_console.py"
+check "控制台操作成功清对应槽位且开关随轮询回真值" "grep -q \"clearErr('route-err')\" lib/vpngate_console.py && grep -q \"clearErr('enabled-err')\" lib/vpngate_console.py && grep -q \"clearErr('country-err')\" lib/vpngate_console.py && grep -q 'j.settings.route_all' lib/vpngate_console.py && grep -q 'j.settings.enabled' lib/vpngate_console.py"
+check "总览刷新错误槽紧挨刷新按钮（pool-err 槽位与写入点）" "grep -q 'pool-err' lib/vpngate_console.py && grep -q \"getElementById('pool-err')\" lib/vpngate_console.py"
+check "总览网关状态徽章与标题同行（不再另起一行）" "grep -q '<h2>网关状态 <span id=\"ov-state\">' lib/vpngate_console.py && ! grep -q '<div class=\"rowline\"><span id=\"ov-state\">' lib/vpngate_console.py"
+check "控制台节点池独立成页（/nodes 路由、标签顺序总览/节点/控制/日志）" "grep -q 'def nodes_body' lib/vpngate_console.py && grep -q '(\"/\", \"总览\"), (\"/nodes\", \"节点\"), (\"/control\", \"控制\"), (\"/logs\", \"日志\")' lib/vpngate_console.py && grep -q 'path == \"/nodes\"' lib/vpngate_console.py"
+check "控制台手动切换接口与信号（switch-node + switch.request）" "grep -q '/api/switch-node' lib/vpngate_console.py && grep -q 'switch.request' lib/vpngate_console.py && grep -q 'def request_switch_node' lib/vpngate_console.py"
+check "守护进程手动切换与驻留（handle_switch_request + manual_ip）" "grep -q 'def handle_switch_request' lib/vpngate.py && grep -q 'SWITCH_REQUEST_PATH' lib/vpngate.py && grep -q 'manual_ip' lib/vpngate.py && grep -q '手动指定节点' lib/vpngate.py && grep -q '已回落自动选择' lib/vpngate.py"
+check "节点页排名表可排序（表头 data-k/箭头/排序状态保存/缺失沉底）" "grep -q 'class=\"sortable\"' lib/vpngate_console.py && grep -q 'data-s-lat' lib/vpngate_console.py && grep -q 'pool-sort' lib/vpngate_console.py && grep -q 'function applySort' lib/vpngate_console.py && grep -q '排序仅影响显示' lib/vpngate_console.py"
+check "节点页点行切换（确认弹窗 + switch-node 调用 + 收敛轮询）" "grep -q '切换到这个节点' lib/vpngate_console.py && grep -q 'switchWatch' lib/vpngate_console.py && grep -q '已切换到' lib/vpngate_console.py"
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-console-sh
+  rm -rf /tmp/vps-tools-console-sh
+  source lib/core.sh; source lib/vpngate.sh
+  vpngate_console_install
+) >/tmp/vps-tools-console-sh.out 2>&1
+check "干跑安装控制台：打印 vpngate-console 单元且只绑回环口径" "grep -q 'vpngate-console' /tmp/vps-tools-console-sh.out && grep -q 'VPNGATE_CONSOLE_PORT=17930' /tmp/vps-tools-console-sh.out && grep -q '127.0.0.1' /tmp/vps-tools-console-sh.out"
+check "干跑安装控制台：state 记 installed 与端口" "grep -q '^vpngate_console_installed=1' /tmp/vps-tools-console-sh/state.conf && grep -q '^vpngate_console_port=17930' /tmp/vps-tools-console-sh/state.conf"
+# --- HTTP 行为驱动（真起服务，urllib 带 cookie 打全流程） ---
+cat > /tmp/vpngate-console-driver.py <<'PYEOF'
+import http.cookiejar, json, re, sys, urllib.error, urllib.parse, urllib.request
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):
+        return None
+
+def opener():
+    cj = http.cookiejar.CookieJar()
+    return urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(cj), NoRedirect())
+
+def req(op, method, url, data=None, headers=None, raw=None):
+    body = raw
+    hd = dict(headers or {})
+    if data is not None:
+        body = urllib.parse.urlencode(data).encode()
+        hd["Content-Type"] = "application/x-www-form-urlencoded"
+    r = urllib.request.Request(url, data=body, method=method, headers=hd)
+    try:
+        resp = op.open(r, timeout=15)
+        return resp.status, resp.headers, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read().decode("utf-8", "replace")
+
+def jpost(op, base, path, obj, csrf=None):
+    hd = {"Content-Type": "application/json"}
+    if csrf:
+        hd["X-CSRF-Token"] = csrf
+    return req(op, "POST", base + path, headers=hd,
+               raw=json.dumps(obj).encode())
+
+def csrf_of(html):
+    m = re.search(r'name="csrf" content="([^"]+)"', html)
+    return m.group(1) if m else ""
+
+phase, base = sys.argv[1], sys.argv[2]
+if phase == "stub":
+    op = opener()
+    st, hd, _ = req(op, "GET", base + "/")
+    assert st == 302 and hd.get("Location", "").endswith("/login"); print("S_UNAUTH_PAGE")
+    st, _, _ = req(op, "GET", base + "/api/status")
+    assert st == 401; print("S_UNAUTH_API")
+    st, _, body = req(op, "POST", base + "/login", {"username": "allen314", "password": "bad"})
+    assert st == 200 and "用户名或密码不正确" in body; print("S_LOGIN_WRONG")
+    st, hd, _ = req(op, "POST", base + "/login", {"username": "allen314", "password": "allen314"})
+    assert st == 302 and hd.get("Location", "").endswith("/change-password"); print("S_MUST_REDIRECT")
+    st, hd, _ = req(op, "GET", base + "/")
+    assert st == 302 and hd.get("Location", "").endswith("/change-password"); print("S_MUST_BLOCK_PAGE")
+    st, _, body = req(op, "GET", base + "/api/status")
+    assert st == 403 and "须先改密码" in body; print("S_MUST_BLOCK_API")
+    st, _, body = req(op, "POST", base + "/change-password",
+                       {"current": "allen314", "new": "short", "confirm": "short"})
+    assert "新密码至少 8 位" in body; print("S_CHANGE_SHORT")
+    st, _, body = req(op, "POST", base + "/change-password",
+                       {"current": "allen314", "new": "newpass123", "confirm": "newpass999"})
+    assert "两次输入的新密码不一致" in body; print("S_CHANGE_MISMATCH")
+    st, hd, _ = req(op, "POST", base + "/change-password",
+                    {"current": "allen314", "new": "newpass123", "confirm": "newpass123"})
+    assert st == 302 and hd.get("Location", "").endswith("/"); print("S_CHANGE_OK")
+    st, _, body = req(op, "GET", base + "/")
+    assert st == 200 and "203.0.113.9" in body and "住宅 IP" in body; print("S_OVERVIEW")
+    assert '<h2>网关状态 <span id="ov-state">' in body; print("S_STATE_BADGE_INLINE")
+    assert '节点池' not in body and 'class="rank"' not in body; print("S_OVERVIEW_NO_POOL")
+    assert body.index('href="/"') < body.index('href="/nodes"') \
+        < body.index('href="/control"') < body.index('href="/logs"'); print("S_TABS_ORDER")
+    csrf = csrf_of(body)
+    assert csrf; print("S_CSRF_PRESENT")
+    st, _, body = jpost(op, base, "/api/route-all", {"on": True})
+    assert st == 403; print("S_CSRF_REJECT")
+    st, _, body = jpost(op, base, "/api/route-all", {"on": True}, csrf)
+    assert json.loads(body)["ok"] is True; print("S_ROUTE_ON")
+    st, _, body = jpost(op, base, "/api/route-all", {"on": False}, csrf)
+    assert json.loads(body)["ok"] is True; print("S_ROUTE_OFF")
+    st, _, body = jpost(op, base, "/api/country", {"country": "KR"}, csrf)
+    assert json.loads(body)["ok"] is True; print("S_COUNTRY")
+    st, _, body = jpost(op, base, "/api/enabled", {"on": False}, csrf)
+    assert json.loads(body)["ok"] is True; print("S_ENABLED")
+    st, _, body = req(op, "GET", base + "/nodes")
+    assert "更新于" in body and "下次" in body and "立即刷新" in body; print("S_POOL_TIMES")
+    assert 'id="pool-err"' in body; print("S_ERR_POOL_SLOT")
+    assert "198.51.100.21" in body and "清洁度" in body and "干净" in body and "中等" in body; print("S_RANK_TABLE")
+    assert "高风险" in body and 'class="cur"' in body; print("S_RANK_CURRENT")
+    assert "实测延迟" in body and "官方速度" in body and "官方分" in body; print("S_RANK_COLS")
+    assert "12 ms" in body and "96 Mbps" in body and "120 Mbps" in body and "10%" in body and "丢包率" in body; print("S_RANK_MEASURED")
+    assert 'id="ccf-btn"' in body and "ccf-box" in body and 'value="JP"' in body and 'value="KR"' in body; print("S_FILTER_UI")
+    assert 'data-cc="JP"' in body and 'data-cc="KR"' in body and "pool-cc-filter" in body and "ccfApply" in body; print("S_FILTER_ROWS")
+    assert "权威分" in body and "Scamalytics" in body and ">95<" in body; print("S_RANK_EXT")
+    assert 'class="sortable"' in body and 'data-s-lat' in body and 'data-k="loss"' in body; print("S_SORT_UI")
+    assert '排序仅影响显示' in body and 'data-ip="198.51.100.21"' in body; print("S_SORT_NOTE")
+    st, _, body = jpost(op, base, "/api/pool-refresh", {}, csrf)
+    assert json.loads(body)["ok"] is True; print("S_REFRESH_POST")
+    st, _, body = jpost(op, base, "/api/switch-node", {"ip": "198.51.100.31"}, csrf)
+    assert json.loads(body)["ok"] is True; print("S_SWITCH_OK")
+    st, _, body = jpost(op, base, "/api/switch-node", {"ip": "203.0.113.200"}, csrf)
+    assert json.loads(body)["ok"] is False; print("S_SWITCH_REJECT")
+    st, _, body = req(op, "GET", base + "/control")
+    assert "127.0.0.1:17928" in body; print("S_CONTROL_PORT")
+    assert body.index('id="route-err"') < body.index('开：经 Xray'); print("S_ERR_ROUTE_IN_ROW")
+    assert body.index('id="enabled-err"') < body.index('停用后隧道拆除'); print("S_ERR_ENABLED_IN_ROW")
+    assert body.index('id="country-err"') < body.index('id="country-note"'); print("S_ERR_COUNTRY_SLOT")
+    assert 'function clearAllErrs' in body and 'clearAllErrs();' in body; print("S_ERR_AUTOCLEAR")
+    assert "clearErr('route-err')" in body and "clearErr('enabled-err')" in body \
+        and "clearErr('country-err')" in body; print("S_ERR_CLEAR_ON_OK")
+    st, _, body = req(op, "GET", base + "/logs")
+    assert "隧道已建立" in body and "拉节点失败" in body; print("S_LOGS_ALL")
+    st, _, body = req(op, "GET", base + "/logs?class=error")
+    assert "拉节点失败" in body and "隧道已建立" not in body; print("S_LOGS_ERROR")
+    st, _, body = req(op, "GET", base + "/logs?class=switch")
+    assert "隧道已建立" in body and "拉节点失败" not in body; print("S_LOGS_SWITCH")
+    st, _, body = req(op, "GET", base + "/logs?class=apply")
+    assert "出口国家已设为" in body; print("S_LOGS_APPLY")
+    req(op, "POST", base + "/logout")
+    st, hd, _ = req(op, "GET", base + "/")
+    assert st == 302 and hd.get("Location", "").endswith("/login"); print("S_LOGOUT")
+    st, _, body = req(op, "POST", base + "/login", {"username": "allen314", "password": "allen314"})
+    assert "用户名或密码不正确" in body; print("S_OLD_PW_DEAD")
+    st, hd, _ = req(op, "POST", base + "/login", {"username": "allen314", "password": "newpass123"})
+    assert st == 302 and hd.get("Location", "").endswith("/") \
+        and "change" not in hd.get("Location", ""); print("S_NEW_PW_OK")
+elif phase == "lock":
+    op = opener()
+    for _ in range(5):
+        req(op, "POST", base + "/login", {"username": "allen314", "password": "bad"})
+    st, _, body = req(op, "POST", base + "/login", {"username": "allen314", "password": "allen314"})
+    assert st == 200 and "尝试过多" in body; print("L_LOCKED")
+elif phase == "real":
+    op = opener()
+    req(op, "POST", base + "/login", {"username": "allen314", "password": "allen314"})
+    st, hd, _ = req(op, "POST", base + "/change-password",
+                    {"current": "allen314", "new": "realpass123", "confirm": "realpass123"})
+    assert st == 302; print("R_CHANGE_OK")
+    st, _, body = req(op, "GET", base + "/")
+    csrf = csrf_of(body)
+    st, _, body = jpost(op, base, "/api/country", {"country": "KR"}, csrf)
+    assert json.loads(body)["ok"] is True; print("R_COUNTRY_OK")
+    st, _, body = jpost(op, base, "/api/enabled", {"on": False}, csrf)
+    assert json.loads(body)["ok"] is True; print("R_ENABLED_OK")
+    st, _, body = jpost(op, base, "/api/route-all", {"on": True}, csrf)
+    assert json.loads(body)["ok"] is True; print("R_ROUTE_ON_OK")
+    st, _, body = jpost(op, base, "/api/route-all", {"on": False}, csrf)
+    assert json.loads(body)["ok"] is True; print("R_ROUTE_OFF_OK")
+    st, _, body = req(op, "GET", base + "/logs?class=apply")
+    assert "route_all 总开关" in body and "出口国家已设为" in body; print("R_LOGS_APPLY")
+    st, _, body = req(op, "GET", base + "/logs")
+    assert body.count("<li>") == 200 and "EV-249" in body; print("R_LOG_LIMIT")
+elif phase == "proxy":
+    # 通用化：任意域名反代——相对跳转、Cookie Secure 只认 X-Forwarded-Proto、
+    # 限速按 X-Forwarded-For 首个 IP 记账（锁的是伪造头 IP 而非连接 IP）
+    fwd = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "gw.example.net"}
+    op = opener()
+    st, hd, _ = req(op, "GET", base + "/", headers=fwd)
+    loc = hd.get("Location", "")
+    assert st == 302 and loc == "/login" and "://" not in loc; print("P_LOC_RELATIVE")
+    st, hd, _ = req(op, "POST", base + "/login",
+                    {"username": "allen314", "password": "allen314"}, headers=fwd)
+    sc = hd.get("Set-Cookie", "")
+    assert st == 302 and "; Secure" in sc and "Domain=" not in sc; print("P_COOKIE_SECURE")
+    op2 = opener()
+    st, hd, _ = req(op2, "POST", base + "/login",
+                    {"username": "allen314", "password": "allen314"})
+    sc = hd.get("Set-Cookie", "")
+    assert st == 302 and "Secure" not in sc and "Domain=" not in sc; print("P_COOKIE_PLAIN")
+    xff = {"X-Forwarded-For": "198.51.100.7"}
+    op3 = opener()
+    for _ in range(5):
+        req(op3, "POST", base + "/login",
+            {"username": "allen314", "password": "bad"}, headers=xff)
+    st, _, body = req(op3, "POST", base + "/login",
+                      {"username": "allen314", "password": "allen314"}, headers=xff)
+    assert st == 200 and "尝试过多" in body; print("P_XFF_LOCKED")
+    op4 = opener()
+    st, hd, _ = req(op4, "POST", base + "/login",
+                    {"username": "allen314", "password": "allen314"})
+    assert st == 302; print("P_CONN_IP_FREE")
+elif phase == "watch":
+    # 候选池手动刷新收敛：/api/status 暴露 pool_refreshed_at；fixture 在后台
+    # 改写 status.json 模拟守护进程刷新完成，轮询应看到新值（页面 JS 同一判据）
+    import time as _t
+    op = opener()
+    req(op, "POST", base + "/login", {"username": "allen314", "password": "allen314"})
+    req(op, "POST", base + "/change-password",
+        {"current": "allen314", "new": "watchpass123", "confirm": "watchpass123"})
+    st, _, body = req(op, "GET", base + "/api/status")
+    assert json.loads(body).get("pool_refreshed_at") == 1700000100; print("E_API_FIELD")
+    seen = None
+    deadline = _t.time() + 15
+    while _t.time() < deadline:
+        st, _, body = req(op, "GET", base + "/api/status")
+        v = json.loads(body).get("pool_refreshed_at")
+        if v and v != 1700000100:
+            seen = v
+            break
+        _t.sleep(0.5)
+    assert seen == 1700001000; print("E_CONVERGE")
+elif phase == "legacy":
+    # 老守护进程的 status.json 没有池刷新/榜单字段：总览照常渲染、刷新行
+    # 显示占位、不出排名表，手动刷新入口仍可用
+    op = opener()
+    req(op, "POST", base + "/login", {"username": "allen314", "password": "allen314"})
+    req(op, "POST", base + "/change-password",
+        {"current": "allen314", "new": "legacypass123", "confirm": "legacypass123"})
+    st, _, body = req(op, "GET", base + "/")
+    assert st == 200 and "网关状态" in body and '节点池' not in body; print("L_OVERVIEW_OK")
+    st, _, body = req(op, "GET", base + "/nodes")
+    assert st == 200 and "更新于" in body and "立即刷新" in body; print("L_NODES_OK")
+    assert 'class="rank"' not in body; print("L_NO_RANK_TABLE")
+    csrf = csrf_of(body)
+    st, _, body = jpost(op, base, "/api/pool-refresh", {}, csrf)
+    assert json.loads(body)["ok"] is True; print("L_REFRESH_OK")
+elif phase == "scam":
+    # Scamalytics 网页填 Key：未登录/must_change/CSRF/空值全拒；保存落盘
+    # 格式与脚本侧一致（两行 + 0600）；页面只显掩码、Key 与用户名全文不外泄；
+    # 清除后文件消失、状态回未设置。argv[3] = fixture 数据目录。
+    import os, stat as _stat
+    keypath = os.path.join(sys.argv[3], "scamalytics.key")
+    FU, FK = "scamuser42", "TESTKEY-SECRET-9876543210"
+    op = opener()
+    st, _, _ = jpost(op, base, "/api/scamalytics", {"username": FU, "key": FK})
+    assert st == 401; print("K_UNAUTH")
+    req(op, "POST", base + "/login", {"username": "allen314", "password": "allen314"})
+    st, _, body = jpost(op, base, "/api/scamalytics", {"username": FU, "key": FK})
+    assert st == 403 and "须先改密码" in body; print("K_MUST_BLOCK")
+    req(op, "POST", base + "/change-password",
+        {"current": "allen314", "new": "scampass123", "confirm": "scampass123"})
+    st, _, body = req(op, "GET", base + "/control")
+    assert st == 200 and "Scamalytics" in body and "未设置" in body \
+        and 'id="scam-save"' in body; print("K_UI_UNSET")
+    csrf = csrf_of(body)
+    st, _, _ = jpost(op, base, "/api/scamalytics", {"username": FU, "key": FK})
+    assert st == 403; print("K_CSRF_REJECT")
+    st, _, body = jpost(op, base, "/api/scamalytics", {"username": FU, "key": ""}, csrf)
+    assert json.loads(body)["ok"] is False; print("K_EMPTY_REJECT")
+    st, _, body = jpost(op, base, "/api/scamalytics", {"username": FU, "key": FK}, csrf)
+    assert json.loads(body)["ok"] is True and FK not in body and FU not in body; print("K_SAVE_OK")
+    raw = open(keypath, "rb").read()
+    assert raw == (FU + "\n" + FK + "\n").encode(); print("K_FILE_FORMAT")
+    assert _stat.S_IMODE(os.stat(keypath).st_mode) == 0o600; print("K_FILE_PERMS")
+    st, _, body = req(op, "GET", base + "/control")
+    assert "已设置" in body and "设置于" in body and "sc***42" in body; print("K_UI_MASKED")
+    assert FK not in body and FU not in body; print("K_UI_NOLEAK")
+    st, _, body = jpost(op, base, "/api/scamalytics-clear", {}, csrf)
+    assert json.loads(body)["ok"] is True and FK not in body; print("K_CLEAR_OK")
+    assert not os.path.exists(keypath); print("K_FILE_GONE")
+    st, _, body = req(op, "GET", base + "/control")
+    assert "未设置" in body and 'id="scam-clear"' not in body; print("K_UI_CLEARED")
+print("DRIVER_%s_DONE" % phase.upper())
+PYEOF
+# fixture A：桩脚本记录调用（验唯一入口被真调）
+CONSOLE_PY="$(pwd)/lib/vpngate_console.py"
+( rm -rf /tmp/vps-tools-console-a && mkdir -p /tmp/vps-tools-console-a/data
+  cd /tmp/vps-tools-console-a
+  printf '{"country": "JP", "port": 17928, "enabled": true, "route_all": false}\n' > data/settings.json
+  python3 -c "
+import json, time
+st = {'updated_at': time.time(), 'state': 'up', 'country_pref': 'JP', 'socks_port': 17928,
+ 'current_node': {'hostname': 'vpn123.example.jp', 'ip': '203.0.113.5', 'country_code': 'JP', 'score': 123456},
+ 'exit': {'ip': '203.0.113.9', 'country_code': 'JP', 'country': 'Japan', 'isp': 'Example ISP', 'residential': True},
+ 'pool_total': 90, 'pool_residential_by_country': {'JP': 3, 'KR': 5}, 'last_switch_at': time.time() - 60,
+ 'pool_refreshed_at': time.time() - 120, 'pool_next_refresh_at': time.time() + 780,
+ 'pool_ranking': [
+   {'rank': 1, 'hostname': 'vpn-a', 'ip': '198.51.100.21', 'country_code': 'JP', 'isp': 'Nice ISP', 'score': 900, 'speed': 96000000, 'clean': 100, 'tier': '干净', 'latency_ms': 12.0, 'loss_pct': 0.0, 'ext_fraud': 5, 'ext_clean': 95},
+   {'rank': 2, 'hostname': 'vpn-b', 'ip': '198.51.100.22', 'country_code': 'JP', 'isp': 'Ok ISP', 'score': 800, 'speed': 45000000, 'clean': 75, 'tier': '中等', 'latency_ms': 30.0, 'loss_pct': 10.0},
+   {'rank': 3, 'hostname': 'vpn-c', 'ip': '198.51.100.31', 'country_code': 'KR', 'isp': 'Korea ISP', 'score': 850, 'speed': 120000000, 'clean': 90, 'tier': '干净', 'latency_ms': 25.0, 'loss_pct': 0.0, 'ext_fraud': None, 'ext_clean': None},
+   {'rank': 4, 'hostname': 'vpn123.example.jp', 'ip': '203.0.113.5', 'country_code': 'JP', 'isp': 'Example ISP', 'score': 700, 'speed': 20000000, 'clean': 30, 'tier': '高风险', 'latency_ms': 48.0, 'loss_pct': 0.0, 'current': True}]}
+json.dump(st, open('data/status.json', 'w'))"
+  printf '2026-12-09 10:00:01 隧道已建立：node-a（JP）dev=tun0\n2026-12-09 10:01:01 拉节点失败（HTTPS 验签口径）：timeout\n2026-12-09 10:02:01 节点列表已刷新：90 个\n' > data/vpngate.log
+  printf '#!/bin/sh\necho "$@" >> /tmp/vps-tools-console-a/calls.log\nexit 0\n' > stub.sh; chmod +x stub.sh
+  VPNGATE_DIR=/tmp/vps-tools-console-a/data VPNGATE_CONSOLE_PORT=18793 VPNGATE_SHELL_CMD=/tmp/vps-tools-console-a/stub.sh \
+    PYTHONDONTWRITEBYTECODE=1 python3 "$CONSOLE_PY" > server.log 2>&1 &
+  SRVPID=$!
+  for i in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:18793/login && break; sleep 0.2; done
+  python3 /tmp/vpngate-console-driver.py stub http://127.0.0.1:18793
+  kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
+) >/tmp/vps-tools-console-a.out 2>&1
+for m in S_UNAUTH_PAGE S_UNAUTH_API S_LOGIN_WRONG S_MUST_REDIRECT S_MUST_BLOCK_PAGE S_MUST_BLOCK_API S_CHANGE_SHORT S_CHANGE_MISMATCH S_CHANGE_OK S_OVERVIEW S_STATE_BADGE_INLINE S_OVERVIEW_NO_POOL S_TABS_ORDER S_CSRF_PRESENT S_CSRF_REJECT S_ROUTE_ON S_ROUTE_OFF S_COUNTRY S_ENABLED S_POOL_TIMES S_ERR_POOL_SLOT S_RANK_TABLE S_RANK_CURRENT S_RANK_COLS S_RANK_MEASURED S_FILTER_UI S_FILTER_ROWS S_RANK_EXT S_SORT_UI S_SORT_NOTE S_REFRESH_POST S_SWITCH_OK S_SWITCH_REJECT S_CONTROL_PORT S_ERR_ROUTE_IN_ROW S_ERR_ENABLED_IN_ROW S_ERR_COUNTRY_SLOT S_ERR_AUTOCLEAR S_ERR_CLEAR_ON_OK S_LOGS_ALL S_LOGS_ERROR S_LOGS_SWITCH S_LOGS_APPLY S_LOGOUT S_OLD_PW_DEAD S_NEW_PW_OK DRIVER_STUB_DONE; do
+  check "控制台桩验 $m" "grep -q '^$m\$' /tmp/vps-tools-console-a.out"
+done
+check "控制台点刷新确实写出 refresh.request 信号文件" "test -f /tmp/vps-tools-console-a/data/refresh.request"
+check "控制台手动切换确实写出 switch.request 信号文件（内容为目标 IP）" "grep -q '^198.51.100.31$' /tmp/vps-tools-console-a/data/switch.request"
+check "控制台总开关确实调用唯一入口（桩记录）" "grep -q '^vpngate_route_all_set 1\$' /tmp/vps-tools-console-a/calls.log && grep -q '^vpngate_route_all_set 0\$' /tmp/vps-tools-console-a/calls.log"
+check "控制台国家/启停确实走脚本入口（桩记录）" "grep -q '^vpngate_set_country KR\$' /tmp/vps-tools-console-a/calls.log && grep -q '^vpngate_set_enabled 0\$' /tmp/vps-tools-console-a/calls.log"
+check "控制台账号文件已生成且 must_change 在改密后清除" "python3 -c \"import json; a = json.load(open('/tmp/vps-tools-console-a/data/console-auth.json')); assert a['must_change'] is False and 'allen314' not in a['hash']\""
+# fixture B：登录限速（独立数据目录，出厂账号）
+( rm -rf /tmp/vps-tools-console-b && mkdir -p /tmp/vps-tools-console-b/data
+  cd /tmp/vps-tools-console-b
+  printf '#!/bin/sh\nexit 0\n' > stub.sh; chmod +x stub.sh
+  VPNGATE_DIR=/tmp/vps-tools-console-b/data VPNGATE_CONSOLE_PORT=18795 VPNGATE_SHELL_CMD=/tmp/vps-tools-console-b/stub.sh \
+    PYTHONDONTWRITEBYTECODE=1 python3 "$CONSOLE_PY" > server.log 2>&1 &
+  SRVPID=$!
+  for i in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:18795/login && break; sleep 0.2; done
+  python3 /tmp/vpngate-console-driver.py lock http://127.0.0.1:18795
+  kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
+) >/tmp/vps-tools-console-b.out 2>&1
+check "控制台登录失败 5 次锁定（正确密码也被拦）" "grep -q '^L_LOCKED\$' /tmp/vps-tools-console-b.out"
+# fixture D：通用化（任意域名反代）——相对跳转 / Cookie Secure 随代理头 / 限速按 XFF 记账
+( rm -rf /tmp/vps-tools-console-d && mkdir -p /tmp/vps-tools-console-d/data
+  cd /tmp/vps-tools-console-d
+  printf '#!/bin/sh\nexit 0\n' > stub.sh; chmod +x stub.sh
+  VPNGATE_DIR=/tmp/vps-tools-console-d/data VPNGATE_CONSOLE_PORT=18797 VPNGATE_SHELL_CMD=/tmp/vps-tools-console-d/stub.sh \
+    PYTHONDONTWRITEBYTECODE=1 python3 "$CONSOLE_PY" > server.log 2>&1 &
+  SRVPID=$!
+  for i in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:18797/login && break; sleep 0.2; done
+  python3 /tmp/vpngate-console-driver.py proxy http://127.0.0.1:18797
+  kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
+) >/tmp/vps-tools-console-d.out 2>&1
+for m in P_LOC_RELATIVE P_COOKIE_SECURE P_COOKIE_PLAIN P_XFF_LOCKED P_CONN_IP_FREE DRIVER_PROXY_DONE; do
+  check "控制台通用化 $m" "grep -q '^$m\$' /tmp/vps-tools-console-d.out"
+done
+# fixture E：刷新收敛——后台改写 status.json 模拟守护进程完成一次刷新
+( rm -rf /tmp/vps-tools-console-e && mkdir -p /tmp/vps-tools-console-e/data
+  cd /tmp/vps-tools-console-e
+  printf '#!/bin/sh\nexit 0\n' > stub.sh; chmod +x stub.sh
+  python3 -c "
+import json, time
+st = {'updated_at': time.time(), 'state': 'up', 'country_pref': 'JP', 'socks_port': 17928,
+ 'current_node': None, 'exit': None, 'pool_total': 42,
+ 'pool_residential_by_country': {'JP': 2}, 'pool_refreshed_at': 1700000100,
+ 'pool_next_refresh_at': 1700001000, 'pool_ranking': [], 'last_switch_at': 0}
+json.dump(st, open('data/status.json', 'w'))"
+  VPNGATE_DIR=/tmp/vps-tools-console-e/data VPNGATE_CONSOLE_PORT=18798 VPNGATE_SHELL_CMD=/tmp/vps-tools-console-e/stub.sh \
+    PYTHONDONTWRITEBYTECODE=1 python3 "$CONSOLE_PY" > server.log 2>&1 &
+  SRVPID=$!
+  for i in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:18798/login && break; sleep 0.2; done
+  ( sleep 3; python3 -c "
+import json, time
+p = 'data/status.json'
+st = json.load(open(p))
+st['updated_at'] = time.time(); st['pool_refreshed_at'] = 1700001000
+st['pool_next_refresh_at'] = 1700001900; st['pool_total'] = 55
+json.dump(st, open(p, 'w'))" ) &
+  python3 /tmp/vpngate-console-driver.py watch http://127.0.0.1:18798
+  kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
+) >/tmp/vps-tools-console-e.out 2>&1
+for m in E_API_FIELD E_CONVERGE DRIVER_WATCH_DONE; do
+  check "控制台刷新收敛 $m" "grep -q '^$m\$' /tmp/vps-tools-console-e.out"
+done
+# fixture F：老 status.json（无池刷新/榜单字段）不崩、整表不渲染
+( rm -rf /tmp/vps-tools-console-f && mkdir -p /tmp/vps-tools-console-f/data
+  cd /tmp/vps-tools-console-f
+  printf '{"country": "JP", "port": 17928, "enabled": true, "route_all": false}\n' > data/settings.json
+  python3 -c "
+import json, time
+st = {'updated_at': time.time(), 'state': 'up', 'country_pref': 'JP', 'socks_port': 17928,
+ 'current_node': {'hostname': 'vpn123.example.jp', 'ip': '203.0.113.5', 'country_code': 'JP', 'score': 123456},
+ 'exit': {'ip': '203.0.113.9', 'country_code': 'JP', 'country': 'Japan', 'isp': 'Example ISP', 'residential': True},
+ 'pool_total': 90, 'pool_residential_by_country': {'JP': 3}, 'last_switch_at': time.time() - 60}
+json.dump(st, open('data/status.json', 'w'))"
+  printf '#!/bin/sh\nexit 0\n' > stub.sh; chmod +x stub.sh
+  VPNGATE_DIR=/tmp/vps-tools-console-f/data VPNGATE_CONSOLE_PORT=18799 VPNGATE_SHELL_CMD=/tmp/vps-tools-console-f/stub.sh \
+    PYTHONDONTWRITEBYTECODE=1 python3 "$CONSOLE_PY" > server.log 2>&1 &
+  SRVPID=$!
+  for i in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:18799/login && break; sleep 0.2; done
+  python3 /tmp/vpngate-console-driver.py legacy http://127.0.0.1:18799
+  kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
+) >/tmp/vps-tools-console-f.out 2>&1
+for m in L_OVERVIEW_OK L_NODES_OK L_NO_RANK_TABLE L_REFRESH_OK DRIVER_LEGACY_DONE; do
+  check "控制台老 status 兼容 $m" "grep -q '^$m\$' /tmp/vps-tools-console-f.out"
+done
+# fixture G：Scamalytics 网页填 Key（保存/掩码/清除/不外泄，独立数据目录）
+( rm -rf /tmp/vps-tools-console-g && mkdir -p /tmp/vps-tools-console-g/data
+  cd /tmp/vps-tools-console-g
+  printf '#!/bin/sh\nexit 0\n' > stub.sh; chmod +x stub.sh
+  VPNGATE_DIR=/tmp/vps-tools-console-g/data VPNGATE_CONSOLE_PORT=18794 VPNGATE_SHELL_CMD=/tmp/vps-tools-console-g/stub.sh \
+    PYTHONDONTWRITEBYTECODE=1 python3 "$CONSOLE_PY" > server.log 2>&1 &
+  SRVPID=$!
+  for i in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:18794/login && break; sleep 0.2; done
+  python3 /tmp/vpngate-console-driver.py scam http://127.0.0.1:18794 /tmp/vps-tools-console-g/data
+  kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
+) >/tmp/vps-tools-console-g.out 2>&1
+for m in K_UNAUTH K_MUST_BLOCK K_UI_UNSET K_CSRF_REJECT K_EMPTY_REJECT K_SAVE_OK K_FILE_FORMAT K_FILE_PERMS K_UI_MASKED K_UI_NOLEAK K_CLEAR_OK K_FILE_GONE K_UI_CLEARED DRIVER_SCAM_DONE; do
+  check "控制台填 Key $m" "grep -q '^$m\$' /tmp/vps-tools-console-g.out"
+done
+check "填 Key 全程假 Key 不进安全日志/事件/服务输出" "python3 -c \"
+import os
+paths = ['/tmp/vps-tools-console-g/data/console-security.log',
+         '/tmp/vps-tools-console-g/data/events.log',
+         '/tmp/vps-tools-console-g/server.log']
+bad = [p for p in paths if os.path.exists(p) and 'TESTKEY-SECRET' in open(p, encoding='utf-8', errors='replace').read()]
+assert not bad, bad\""
+# fixture C：真实脚本链（干跑环境，临时 state 目录）+ 日志 200 条上限
+( rm -rf /tmp/vps-tools-console-c && mkdir -p /tmp/vps-tools-console-c/vpngate
+  cd /tmp/vps-tools-console-c && touch state.conf
+  printf '{"country": "JP", "port": 17928, "enabled": true, "route_all": false}\n' > vpngate/settings.json
+  cp /tmp/vps-tools-console-a/data/status.json vpngate/status.json
+  python3 -c "
+lines = []
+for i in range(250):
+    lines.append('2026-12-09 00:%02d:%02d 节点列表已刷新 EV-%03d' % (i // 60, i % 60, i))
+open('vpngate/vpngate.log', 'w').write('\n'.join(lines) + '\n')"
+  VPS_TOOLS_DIR=/tmp/vps-tools-console-c VPS_TOOLS_DRY_RUN=1 VPNGATE_DIR=/tmp/vps-tools-console-c/vpngate VPNGATE_CONSOLE_PORT=18796 \
+    PYTHONDONTWRITEBYTECODE=1 python3 "$CONSOLE_PY" > server.log 2>&1 &
+  SRVPID=$!
+  for i in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:18796/login && break; sleep 0.2; done
+  python3 /tmp/vpngate-console-driver.py real http://127.0.0.1:18796
+  kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
+) >/tmp/vps-tools-console-c.out 2>&1
+for m in R_CHANGE_OK R_COUNTRY_OK R_ENABLED_OK R_ROUTE_ON_OK R_ROUTE_OFF_OK R_LOGS_APPLY R_LOG_LIMIT DRIVER_REAL_DONE; do
+  check "控制台真链 $m" "grep -q '^$m\$' /tmp/vps-tools-console-c.out"
+done
+check "真链改国家：settings 与 state 同步（投影路径）" "grep -q '\"country\": \"KR\"' /tmp/vps-tools-console-c/vpngate/settings.json && grep -q '^vpngate_country=KR' /tmp/vps-tools-console-c/state.conf"
+check "真链停用：settings 与 state 同步" "grep -q '\"enabled\": false' /tmp/vps-tools-console-c/vpngate/settings.json && grep -q '^vpngate_enabled=0' /tmp/vps-tools-console-c/state.conf"
+check "真链总开关：settings 与 state 同步且回到关" "grep -q '\"route_all\": false' /tmp/vps-tools-console-c/vpngate/settings.json && grep -q '^vpngate_route_all=0' /tmp/vps-tools-console-c/state.conf"
+check "真链事件文件：route_all 与国家/启停都落 events.log" "grep -q 'route_all 总开关' /tmp/vps-tools-console-c/vpngate/events.log && grep -q '出口国家已设为' /tmp/vps-tools-console-c/vpngate/events.log && grep -q '网关已停用' /tmp/vps-tools-console-c/vpngate/events.log"
 
 echo "----"
 echo "通过 $PASS，失败 $FAIL"

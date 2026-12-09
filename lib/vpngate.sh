@@ -200,20 +200,36 @@ vpngate_gateway_active() { # -> 0=网关在 state 里是启用状态且 SOCKS �
   valid_port "$(vpngate_socks_port)"
 }
 
-vpngate_apply() { # vpngate_apply：按总开关把接线写进/撤出已装核心（Xray 走 xray_vpngate_apply、Hy2 走 hy2_vpngate_apply）；mode=on 当且仅当 网关启用 && route_all 开。守护进程只提供 SOCKS 口，不重启。
+vpngate_apply() { # vpngate_apply：按总开关把接线写进/撤出已装核心（Xray 走 xray_vpngate_apply、Hy2 走 hy2_vpngate_apply）；mode=on 当且仅当 网关启用 && route_all 开。守护进程只提供 SOCKS 口，不重启。开态先取本机公网 IP（public_ip 惯例：state 缓存 -> 云元数据 -> 公网回显）生成管理面直连豁免，取不到合法 IP 就整单中止、两边配置都不动（宁可不接线，也不接出一条会冻住控制台的线）。
   step "应用全量接线到 Xray / Hysteria2"
-  local port mode="off" failed=0 did=0
+  local port mode="off" failed=0 did=0 self_ip=""
   port="$(vpngate_socks_port)"
   if vpngate_gateway_active && [[ "$(vpngate_route_all)" = "1" ]]; then mode="on"; fi
+  if [[ "$mode" = "on" && "$DRY_RUN" != "1" ]]; then
+    self_ip="$(public_ip || true)"
+    if ! valid_ipv4 "$self_ip"; then
+      error "取不到本机公网 IP，无法生成管理面直连豁免规则，接线未动（两边旧配置保留）；确认公网 IP 可获取后重试。"
+      return 1
+    fi
+  fi
   if [[ -n "${XRAY_CONFIG:-}" && -f "$XRAY_CONFIG" ]] && declare -F xray_vpngate_apply >/dev/null 2>&1; then
-    did=1; xray_vpngate_apply "$mode" "$port" || failed=1
+    did=1; xray_vpngate_apply "$mode" "$port" "$self_ip" || failed=1
   fi
   if [[ -n "${HY2_CONFIG:-}" && -f "$HY2_CONFIG" ]] && declare -F hy2_vpngate_apply >/dev/null 2>&1; then
-    did=1; hy2_vpngate_apply "$mode" "$port" || failed=1
+    did=1; hy2_vpngate_apply "$mode" "$port" "$self_ip" || failed=1
   fi
   if [[ "$did" = "0" ]]; then warn "没找到 Xray / Hysteria2 的配置文件，没有可接线的核心（先装协议再拨开关）。"; return 0; fi
   if [[ "$failed" != "0" ]]; then error "至少一个核心接线失败，失败的那边旧配置已保留、没有重启。"; return 1; fi
   info "接线处理完成（VPNGate 守护进程只提供 SOCKS 口，不用重启）。"
+}
+
+vpngate_set_enabled() { # vpngate_set_enabled <0|1>：网关启停的写入口——与改国家/改端口同一条投影链（set_state -> 重写 settings.json -> 在跑才重启）；控制台（第三步）也调这个函数，不许直接改 settings.json 的 enabled
+  local v="$1"
+  [[ "$v" = "1" || "$v" = "0" ]] || { error "enabled 只接受 0 或 1。"; return 1; }
+  set_state vpngate_enabled "$v"
+  vpngate_write_settings "$(vpngate_setting country)" "$(vpngate_setting port)" "$v"
+  if [[ "$v" = "1" ]]; then info "VPNGate 网关已启用。"; else info "VPNGate 网关已停用（隧道将拆除）。"; fi
+  vpngate_restart_if_running
 }
 
 vpngate_route_all_set() { # vpngate_route_all_set <0|1>：总开关的唯一写入口——写 state -> 投影 settings.json -> 立即 apply；控制台（第三步）也调这个函数，不许绕过它直接改键
@@ -222,11 +238,83 @@ vpngate_route_all_set() { # vpngate_route_all_set <0|1>：总开关的唯一写�
   set_state vpngate_route_all "$v"
   vpngate_write_settings "$(vpngate_setting country)" "$(vpngate_setting port)" "$(vpngate_setting enabled)" "$v"
   if [[ "$v" = "1" ]]; then info "全部流量走住宅出口：已开（开关开着而隧道断了，流量会失败、不会回落直连）"; else info "全部流量走住宅出口：已关"; fi
-  vpngate_apply
+  local rc=0
+  vpngate_apply || rc=$?
+  # 配置应用事件：与控制台共用同一份 events.log（格式 "YYYY-MM-DD HH:MM:SS <一句话>"，
+  # 类别固定「配置应用」）；route_all 的事件只在这里写，控制台不重复记。
+  printf '%s route_all 总开关：%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$([[ "$v" = "1" ]] && echo '开（全部流量走住宅出口）' || echo '关（全部直连）')" >> "${VPNGATE_HOME}/events.log" 2>/dev/null || true
+  return $rc
 }
 
-vpngate_route_all_toggle() { # 管理菜单项：拨动总开关
+vpngate_route_all_toggle() { # 拨动总开关（函数保留：运行期操作已收归网页控制台，本函数不再挂管理菜单）
   if [[ "$(vpngate_route_all)" = "1" ]]; then vpngate_route_all_set 0; else vpngate_route_all_set 1; fi
+}
+
+# ================= 网页控制台（第三步：lib/vpngate_console.py） =================
+# 控制台是单文件 Python 标准库服务，只绑 127.0.0.1:17930，对外靠子域名反代（部署环节处理）。
+# 它只读写 VPNGATE_HOME 下的数据文件，状态类写操作一律回调本文件的既有入口
+# （vpngate_route_all_set / vpngate_set_country / vpngate_set_enabled），不在此另开写路径；
+# 唯一例外是凭据文件 scamalytics.key：控制台直接写、与 vpngate_set_scamalytics 同格式同文件。
+VPNGATE_CONSOLE_SERVICE="vpngate-console"
+VPNGATE_CONSOLE_UNIT="/etc/systemd/system/${VPNGATE_CONSOLE_SERVICE}.service"
+VPNGATE_CONSOLE_DEFAULT_PORT="17930"
+VPNGATE_CONSOLE_PY="${VPNGATE_LIB_DIR}/vpngate_console.py"
+
+vpngate_console_installed() { [[ "$(get_state vpngate_console_installed)" = "1" || -f "$VPNGATE_CONSOLE_UNIT" ]]; }
+vpngate_console_running() { systemctl is-active --quiet "$VPNGATE_CONSOLE_SERVICE" 2>/dev/null; }
+vpngate_console_port() { local p; p="$(get_state vpngate_console_port)"; [[ -n "$p" ]] && echo "$p" || echo "$VPNGATE_CONSOLE_DEFAULT_PORT"; }
+
+vpngate_console_install() {
+  step "安装 VPNGate 网页控制台（systemd 单元 $VPNGATE_CONSOLE_SERVICE，只绑 127.0.0.1）"
+  local port; port="$(vpngate_console_port)"
+  valid_port "$port" || { error "state 里的 vpngate_console_port 不是合法端口：$port"; return 1; }
+  [[ -f "$VPNGATE_CONSOLE_PY" ]] || { error "找不到控制台程序 $VPNGATE_CONSOLE_PY，整包不完整。"; return 1; }
+  if [[ "$DRY_RUN" != "1" ]]; then command -v python3 >/dev/null 2>&1 || { error "未装 python3，控制台跑不了，请先装依赖。"; return 1; }; fi
+  local unit_content
+  unit_content="[Unit]
+Description=VPNGate 网关网页控制台（只绑回环，对外靠反代）
+After=network.target
+[Service]
+Type=simple
+Environment=VPNGATE_DIR=${VPNGATE_HOME}
+Environment=VPNGATE_CONSOLE_PORT=${port}
+ExecStart=/usr/bin/python3 ${VPNGATE_CONSOLE_PY}
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target"
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 将写入 $VPNGATE_CONSOLE_UNIT 并 systemctl daemon-reload; systemctl enable --now $VPNGATE_CONSOLE_SERVICE，单元内容："
+    printf '%s\n' "$unit_content"
+  else
+    printf '%s\n' "$unit_content" > "$VPNGATE_CONSOLE_UNIT"
+    systemctl daemon-reload; systemctl enable --now "$VPNGATE_CONSOLE_SERVICE"
+  fi
+  set_state vpngate_console_installed 1; set_state vpngate_console_port "$port"
+  info "控制台已安装：本机 http://127.0.0.1:${port}（只绑回环，对外访问需配子域名反代；首次登录 allen314/allen314，登录后强制改密）"
+}
+
+vpngate_console_uninstall() {
+  step "卸载 VPNGate 网页控制台（只删 systemd 单元与服务，保留 $VPNGATE_HOME 数据与账号）"
+  echo "将删：$VPNGATE_CONSOLE_UNIT（服务 $VPNGATE_CONSOLE_SERVICE）"; echo "保留：$VPNGATE_HOME/（settings/状态/日志/控制台账号哈希）"
+  confirm "确认卸载网页控制台吗？" || return 1
+  if [[ "$DRY_RUN" != "1" ]]; then systemctl disable --now "$VPNGATE_CONSOLE_SERVICE" 2>/dev/null || true; rm -f "$VPNGATE_CONSOLE_UNIT"; systemctl daemon-reload; fi
+  set_state vpngate_console_installed 0; info "网页控制台已卸载。"
+}
+
+vpngate_console_status_view() {
+  echo "控制台：已安装：$(vpngate_console_installed && echo 是 || echo 否)  运行：$(vpngate_console_running && echo 运行中 || echo 未运行)  地址：http://127.0.0.1:$(vpngate_console_port)（只绑回环）"
+}
+
+vpngate_set_scamalytics() { # 脚本侧写入口（与网页控制台共写同一份 scamalytics.key，格式一致）：把 Scamalytics 用户名/Key 写进数据目录 scamalytics.key（两行纯文本、0600）；Key 用静默读入不回显、不进 state/settings.json、不进仓库；守护进程每轮刷新热读此文件，无文件/删文件 = 功能关闭。日常填 Key 走网页控制台，本函数保留作部署/应急入口，不再挂管理菜单
+  local user key
+  read -rp "Scamalytics 用户名： " user
+  read -rsp "Scamalytics API Key（输入不回显）： " key; echo
+  if [[ -z "$user" || -z "$key" ]]; then error "用户名和 Key 都不能为空，未写入。"; return 1; fi
+  mkdir -p "$VPNGATE_HOME"
+  printf '%s\n%s\n' "$user" "$key" > "${VPNGATE_HOME}/scamalytics.key"
+  chmod 600 "${VPNGATE_HOME}/scamalytics.key"
+  echo "已写入 ${VPNGATE_HOME}/scamalytics.key（权限 600）。守护进程下轮刷新起生效：榜单候选补查欺诈分（缓存 7 天、每轮新查上限 10），fraud >= 50 的节点按高风险过滤；删除该文件即关闭。"
 }
 
 vpngate_manage_menu() {
@@ -237,24 +325,25 @@ vpngate_manage_menu() {
   fi
   while true; do
     clear 2>/dev/null || true
-    echo "== 管理 VPNGate 网关 =="; echo "运行：$(vpngate_running && echo 运行中 || echo 未运行)  国家：$(vpngate_setting country | sed 's/^$/不限/')  SOCKS：127.0.0.1:$(vpngate_setting port)  全部流量走住宅出口：$([[ "$(vpngate_route_all)" = "1" ]] && echo 开 || echo 关)"
+    echo "== 管理 VPNGate 网关 =="; echo "运行：$(vpngate_running && echo 运行中 || echo 未运行)  国家：$(vpngate_setting country | sed 's/^$/不限/')  SOCKS：127.0.0.1:$(vpngate_setting port)  全部流量走住宅出口：$([[ "$(vpngate_route_all)" = "1" ]] && echo 开 || echo 关)  控制台：$(vpngate_console_installed && echo "已装 127.0.0.1:$(vpngate_console_port)" || echo 未装)"
+    echo "（命令行只做部署：安装/卸载/服务/状态；运行期操作——总开关、出口国家、网关启停、Scamalytics 填 Key——请用网页控制台）"
     echo "1) 查看状态"
     echo "2) 启动"
     echo "3) 停止"
     echo "4) 重启"
-    echo "5) 改出口国家"
-    echo "6) 改 SOCKS 端口"
-    echo "7) 卸载"
-    echo "8) 全部流量走住宅出口：$([[ "$(vpngate_route_all)" = "1" ]] && echo 开（点此关） || echo 关（点此开）)"
+    echo "5) 改 SOCKS 端口"
+    echo "6) 卸载"
+    echo "7) 安装网页控制台"
+    echo "8) 卸载网页控制台"
     echo "0) 返回"
     read -rp "选： " c
     case "$c" in
-      1) vpngate_status_view; pause;;
+      1) vpngate_status_view; vpngate_console_status_view; pause;;
       2) systemctl start "$VPNGATE_SERVICE";; 3) systemctl stop "$VPNGATE_SERVICE";; 4) systemctl restart "$VPNGATE_SERVICE";;
-      5) vpngate_set_country; pause;;
-      6) vpngate_set_port; pause;;
-      7) vpngate_uninstall; pause;;
-      8) vpngate_route_all_toggle; pause;;
+      5) vpngate_set_port; pause;;
+      6) vpngate_uninstall; pause;;
+      7) vpngate_console_install; pause;;
+      8) vpngate_console_uninstall; pause;;
       0) return 0;;
       *) echo "无效选项。";;
     esac
