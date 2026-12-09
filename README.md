@@ -45,6 +45,8 @@ sudo bash vps-tools.sh
 
 **注意 Reality：** Reality 不用用户自己的证书——它借用真实站点的 TLS 握手/SNI，所以“SSL 由我们匹配/生成/续期”只适用于 Trojan / VLESS+TLS，不适用于 Xray-Reality。连接地址仍是客户域名。
 
+**trojan-x（可选）：** Xray 核心内置的 Trojan 入站，与 VLESS+REALITY 共用同一个 Xray 进程和配置，不是上面那个独立 Trojan-GFW 二进制。装 Xray 时向导会问是否同时开启（默认关，也可在 Xray 管理菜单 10) 里随时开关）；开启后多一个 Trojan 入站（默认 10443/TCP，真 TLS，证书与 Trojan/Hy2 共用同一套；本机 80 有 web 服务时回落 127.0.0.1:80），老 Trojan 客户端可直接连，客户端文件是 `clients/trojanx-<域名>.txt/.png`，节点名仍是 `Trojan-<域名>`。
+
 ## 域名、密码、SSL
 
 - 域名用户自解析到本机，脚本校验 A/AAAA 必须含本机 IP，不许绕过。

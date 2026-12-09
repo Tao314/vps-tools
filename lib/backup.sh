@@ -199,6 +199,7 @@ regenerate_all_clients() {
   local domain; domain="$(get_state domain)"; [[ -n "$domain" ]] || return 0
   trojan_installed && trojan_client_config "$domain" "$(get_state trojan_password)" "$(get_state trojan_port)" || true
   xray_installed && xray_client_config "$domain" "$(get_state xray_port)" || true
+  xray_installed && [[ "$(get_state trojanx_enabled)" = "1" ]] && trojanx_client_config "$domain" "$(get_state trojanx_password)" "$(get_state trojanx_port)" || true
   hy2_installed && hy2_client_config "$domain" "$(get_state hy2_password)" "$(get_state hy2_port)" || true
   info "三个协议的客户端配置已按新域名重新生成。"
 }

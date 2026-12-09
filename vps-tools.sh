@@ -69,6 +69,7 @@ source "$SCRIPT_DIR/lib/bbr.sh"
 source "$SCRIPT_DIR/lib/warp.sh"
 source "$SCRIPT_DIR/lib/takeover.sh"
 source "$SCRIPT_DIR/lib/backup.sh"
+source "$SCRIPT_DIR/lib/vpngate.sh"
 
 install_dependencies() {
   step "安装依赖"
@@ -81,7 +82,7 @@ install_dependencies() {
 # Hy2 加长版 9 步：端口之后、确认之前多问混淆 -> 伪装站 -> 端口跳跃，Trojan/Xray 仍是 6 步原样
 install_wizard() { # install_wizard <trojan|xray|hy2>
   local proto="$1" domain password port p
-  local total=6 obfs_on=0 masq_url="" masq_in="" hop_on=0
+  local total=6 obfs_on=0 masq_url="" masq_in="" hop_on=0 trojanx_on=0 trojanx_password="" trojanx_port=""
   [[ "$proto" = "hy2" ]] && total=9
   echo "== 安装向导：$proto（$total 步，确认前不改任何配置）=="
   echo "[1/$total] 系统检查"; check_system || { error "系统检查未通过。"; return 1; }
@@ -117,16 +118,33 @@ install_wizard() { # install_wizard <trojan|xray|hy2>
     echo "开启后 UDP $HY2_HOP_DEFAULT_RANGE 一段端口都会转发到 Hy2 端口；移动网络（5G）下可能帮倒忙，默认不开，装完也能在管理菜单 11) 里开。"
     if confirm "是否开启端口跳跃？"; then hop_on=1; fi
   fi
+  if [[ "$proto" = "xray" ]]; then
+    echo "[附加] trojan-x（Xray 内置 Trojan 入站）"
+    echo "开启后同一个 Xray 进程多一个 Trojan 入站（真 TLS 证书），老 Trojan 客户端可直接连；默认不开，装完也能在 Xray 管理菜单 10) 里开。"
+    if confirm "是否同时开启 trojan-x？"; then
+      trojanx_on=1
+      trojanx_password="$(password_prompt trojan-x)"
+      read -rp "trojan-x 端口（默认 $TROJANX_DEFAULT_PORT）： " trojanx_port
+      trojanx_port="${trojanx_port:-$TROJANX_DEFAULT_PORT}"
+      valid_port "$trojanx_port" || { error "trojan-x 端口无效。"; return 1; }
+      [[ "$trojanx_port" != "$port" ]] || { error "trojan-x 端口不能和 Xray 端口相同。"; return 1; }
+      echo "trojan-x 需要域名证书（Reality 本身不用自己的证书）："
+      install_cert_for_domain "$domain" || { warn "证书未就绪，trojan-x 需要证书才能跑，请先处理证书。"; return 1; }
+    fi
+  fi
   echo "[$total/$total] 确认"
   echo "协议：$proto  域名：$domain  端口：$port"
   if [[ "$proto" = "hy2" ]]; then
     echo "混淆：$([[ "$obfs_on" = "1" ]] && echo "开（Salamander）" || echo "关")  伪装站：$masq_url  端口跳跃：$([[ "$hop_on" = "1" ]] && echo "开（$HY2_HOP_DEFAULT_RANGE）" || echo "关")"
   fi
+  if [[ "$proto" = "xray" ]]; then
+    echo "trojan-x：$([[ "$trojanx_on" = "1" ]] && echo "开（Trojan 入站，端口 $trojanx_port，真 TLS）" || echo "关")"
+  fi
   confirm "确认安装吗？" || { info "已取消，什么都没改。"; return 1; }
   set_state domain "$domain"
   case "$proto" in
     trojan) trojan_install "$domain" "$password" "$port" ;;
-    xray) xray_install "$domain" "$port" ;;
+    xray) xray_install "$domain" "$port" "$trojanx_on" "$trojanx_password" "$trojanx_port" ;;
     hy2) hy2_install "$domain" "$password" "$port" "$obfs_on" "$masq_url" "$hop_on" ;;
   esac
 }
@@ -138,12 +156,14 @@ install_menu() {
     echo "1) 安装 Trojan（10443/TCP）"
     echo "2) 安装 Xray（20443/TCP，VLESS+Reality+Vision）"
     echo "3) 安装 Hysteria2（30443/UDP）"
+    echo "4) 安装 VPNGate 住宅网关（本地 SOCKS 127.0.0.1:17928）"
     echo "0) 返回"
     read -rp "选： " c
     case "$c" in
       1) install_wizard trojan; pause;;
       2) install_wizard xray; pause;;
       3) install_wizard hy2; pause;;
+      4) vpngate_install; pause;;
       0) return 0;;
       *) echo "无效选项。";;
     esac
@@ -157,10 +177,11 @@ manage_menu() {
     echo "1) 管理 Trojan"
     echo "2) 管理 Xray"
     echo "3) 管理 Hysteria2"
+    echo "4) 管理 VPNGate 网关"
     echo "0) 返回"
     read -rp "选： " c
     case "$c" in
-      1) trojan_manage_menu;; 2) xray_manage_menu;; 3) hy2_manage_menu;;
+      1) trojan_manage_menu;; 2) xray_manage_menu;; 3) hy2_manage_menu;; 4) vpngate_manage_menu;;
       0) return 0;;
       *) echo "无效选项。";;
     esac
@@ -215,9 +236,10 @@ case "${1:-}" in
   install) install_wizard "${2:-trojan}"; exit $?;;
   bbr) bbr_menu; exit 0;;
   warp) warp_menu; exit 0;;
+  vpngate) vpngate_manage_menu; exit 0;;
   backup) do_backup manual; exit 0;;
   --version|-v) echo "vps-tools v${VPS_TOOLS_VERSION}"; exit 0;;
-  --help|-h) echo "用法：sudo bash vps-tools.sh [status|install <trojan|xray|hy2>|bbr|warp|backup|--version]"; exit 0;;
+  --help|-h) echo "用法：sudo bash vps-tools.sh [status|install <trojan|xray|hy2>|bbr|warp|vpngate|backup|--version]"; exit 0;;
   "") main_menu;;
   *) echo "未知参数：$1，用 --help 查看。"; exit 1;;
 esac

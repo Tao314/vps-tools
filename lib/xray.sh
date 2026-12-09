@@ -11,6 +11,10 @@ XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_SERVICE="/etc/systemd/system/xray.service"
 XRAY_DEFAULT_PORT="20443"
 XRAY_DEFAULT_SNI="www.microsoft.com"
+# trojan-x：Xray 核心内置 Trojan 入站，与 VLESS+REALITY 共用同一个 Xray 进程/同一份配置，
+# 不是 lib/trojan.sh 那个独立 Trojan-GFW 二进制；老 Trojan 客户端连它无感，服务端流量归 Xray 管（tag 预留给将来路由生成）。
+TROJANX_DEFAULT_PORT="10443"
+TROJANX_TAG="trojan-x-in"
 
 xray_installed() { [[ -x "$XRAY_BIN" && -f "$XRAY_CONFIG" ]]; }
 xray_running() { systemctl is-active --quiet xray.service 2>/dev/null; }
@@ -146,10 +150,24 @@ PYEOF
   return 0
 }
 
-xray_install() { # xray_install <域名> <端口>
+xray_install() { # xray_install <域名> <端口> [trojanx开关 0/1] [trojanx密码] [trojanx端口]（后三项缺省 = 关，老调用方不传就是旧行为）
   local domain="$1" port="${2:-$XRAY_DEFAULT_PORT}" uuid sni="$XRAY_DEFAULT_SNI"
+  local trojanx_on="${3:-0}" trojanx_password="${4:-}" trojanx_port="${5:-$TROJANX_DEFAULT_PORT}"
+  local trojanx_fallback="" trojanx_obj="" trojanx_frag=""
   step "安装 Xray v${XRAY_VERSION}（VLESS + Reality + Vision）"
   if port_listening "$port" tcp; then error "端口 $port 已被占用，不自动改、不杀进程。"; return 1; fi
+  if [[ "$trojanx_on" = "1" ]]; then
+    # trojan-x 与 REALITY 入站同进程共存：端口不能撞、不能被占、密码不能为空、真 TLS 证书必须就绪（向导已走 ACME 流程，这里兜底）
+    valid_port "$trojanx_port" || { error "trojan-x 端口无效：$trojanx_port"; return 1; }
+    [[ "$trojanx_port" != "$port" ]] || { error "trojan-x 端口不能和 Xray 端口相同（$port）。"; return 1; }
+    if port_listening "$trojanx_port" tcp; then error "trojan-x 端口 $trojanx_port 已被占用，不自动改、不杀进程。"; return 1; fi
+    [[ -n "$trojanx_password" ]] || { error "trojan-x 密码为空，已中止（向导会先问密码）。"; return 1; }
+    if [[ "$DRY_RUN" != "1" && ( ! -f "${VPS_TOOLS_CERTS}/${domain}.crt" || ! -f "${VPS_TOOLS_CERTS}/${domain}.key" ) ]]; then
+      error "trojan-x 需要域名证书 ${VPS_TOOLS_CERTS}/${domain}.crt/.key，未找到（Reality 本身不用证书，trojan-x 用真 TLS），请先在域名与 SSL 菜单里处理证书。"
+      return 1
+    fi
+    trojanx_fallback="$(trojanx_fallback_pick)"
+  fi
   uuid="$(cat /proc/sys/kernel/random/uuid)"
   local zip; zip="$(xray_zip_name)" || { error "不支持该架构（${ARCH:-$(uname -m)}），Xray 官方没有对应的预编译包，已中止安装。"; return 1; }
   local url="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/${zip}"
@@ -163,6 +181,12 @@ xray_install() { # xray_install <域名> <端口>
     read -r priv pub <<< "$("$XRAY_BIN" x25519 2>/dev/null | awk '/Private/{p=$NF} /Password/{print p" "$NF}' || echo "dryrun-priv dryrun-pub")"
     mkdir -p "$(dirname "$XRAY_CONFIG")"
   else priv="dryrun-priv"; pub="dryrun-pub"; fi
+  if [[ "$trojanx_on" = "1" ]]; then
+    # 入站片段用 python 生成：密码里的引号/反斜杠等特殊字符靠 json 转义，不能手拼（拼错就是坏 JSON 或密码变形）
+    trojanx_obj="$(trojanx_inbound_json "$trojanx_port" "$trojanx_password" "$domain" "$trojanx_fallback")" \
+      || { error "生成 trojan-x 入站失败（需要 python3 做 JSON 转义）。"; rm -rf "$workdir"; return 1; }
+    trojanx_frag=", $trojanx_obj"
+  fi
   cat > /tmp/xray-config.json <<EOF
 {
   "log": { "loglevel": "warning" },
@@ -178,7 +202,7 @@ xray_install() { # xray_install <域名> <端口>
         "privateKey": "$priv", "shortIds": ["$sid"]
       }
     }
-  }],
+  }${trojanx_frag}],
   "outbounds": [
     { "protocol": "freedom", "tag": "direct" },
     { "protocol": "blackhole", "tag": "blocked" }
@@ -186,6 +210,7 @@ xray_install() { # xray_install <域名> <端口>
 }
 EOF
   validate_json /tmp/xray-config.json || { error "配置校验失败，未写入。"; rm -rf "$workdir"; return 1; }
+  trojanx_config_structure_ok /tmp/xray-config.json "$trojanx_on" || { error "trojan-x 结构自检没过（trojan 入站层级/密码/证书路径不对），未写入。"; rm -rf "$workdir"; return 1; }
   if [[ "$DRY_RUN" != "1" ]]; then
     atomic_write "$XRAY_CONFIG" /tmp/xray-config.json
     cat > "$XRAY_SERVICE" <<EOF
@@ -205,7 +230,12 @@ EOF
   fi
   set_state xray_installed 1; set_state xray_port "$port"; set_state xray_uuid "$uuid"
   set_state xray_private_key "$priv"; set_state xray_public_key "$pub"; set_state xray_sni "$sni"; set_state xray_domain "$domain"; set_state xray_short_id "$sid"
+  set_state trojanx_enabled "$trojanx_on"
+  if [[ "$trojanx_on" = "1" ]]; then
+    set_state trojanx_port "$trojanx_port"; set_state trojanx_password "$trojanx_password"; set_state trojanx_domain "$domain"; set_state trojanx_fallback "$trojanx_fallback"
+  fi
   xray_client_config "$domain" "$port"
+  if [[ "$trojanx_on" = "1" ]]; then trojanx_client_config "$domain" "$trojanx_password" "$trojanx_port"; fi
   rm -rf "$workdir"; info "Xray 安装完成：$domain:$port（Reality，SNI $sni）"
 }
 
@@ -236,6 +266,280 @@ xray_client_config() { # xray_client_config <域名> <端口>
   show_qr "$uri" "$png"
 }
 
+# ================= trojan-x：Xray 内置 Trojan 入站 =================
+# 与独立 Trojan-GFW（lib/trojan.sh）的区别：不装第二个二进制，Trojan 入站直接长在 Xray 配置里，
+# 证书复用 ${VPS_TOOLS_CERTS}/<域名>.crt/.key（与 Trojan/Hy2 同一套 ACME 流程），入站 tag 固定 trojan-x-in 给将来路由生成预留。
+# sniffing 不加：与现有 VLESS 入站口径一致（模板里就没有 sniffing 段），将来做路由时再统一补。
+
+trojanx_fallback_pick() { # -> 本机 80 有 web 服务在听就输出 127.0.0.1:80，否则空（探测流量回落到本机真站，和老 Trojan 的 remote_addr 口径一致）
+  if port_listening 80 tcp; then echo "127.0.0.1:80"; fi
+}
+
+trojanx_inbound_json() { # trojanx_inbound_json <端口> <密码> <域名> [回落] -> trojan 入站 JSON 对象（单行）；密码等特殊字符靠 python json 转义，手拼会坏；python3 不可用返回 1
+  local port="$1" password="$2" domain="$3" fallback="${4:-}"
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$port" "$password" "$domain" "$fallback" "$VPS_TOOLS_CERTS" "$TROJANX_TAG" <<'PYEOF'
+import json, sys
+port, password, domain, fallback, certdir, tag = sys.argv[1:7]
+ib = {
+    "tag": tag,
+    "port": int(port),
+    "protocol": "trojan",
+    "settings": {"clients": [{"password": password}]},
+    "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+            "certificates": [{"certificateFile": certdir + "/" + domain + ".crt", "keyFile": certdir + "/" + domain + ".key"}],
+            "alpn": ["http/1.1"],
+        },
+    },
+}
+if fallback:
+    ib["settings"]["fallbacks"] = [{"dest": fallback, "xver": 0}]
+print(json.dumps(ib, ensure_ascii=False))
+PYEOF
+}
+
+trojanx_config_structure_ok() { # trojanx_config_structure_ok <文件> [期望开启 0/1]：JSON 结构自检——validate_json 只验语法，验不出 trojan 入站缺密码/证书路径写空这类层级问题（照样是合法 JSON、服务照样能启动，但实际连不上），写配置后多这一道闸。期望开启时：tag 唯一、protocol 是 trojan、clients 密码非空、证书路径非空；期望关闭时：不许有该 tag。python3 不可用时跳过（返回 0），不拦正常安装。
+  local f="$1" want="${2:-1}"
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$f" "$want" "$TROJANX_TAG" <<'PYEOF'
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+tx = [i for i in (cfg.get("inbounds") or []) if i.get("tag") == sys.argv[3]]
+if sys.argv[2] == "1":
+    if len(tx) != 1:
+        sys.exit(1)
+    ib = tx[0]
+    if ib.get("protocol") != "trojan":
+        sys.exit(1)
+    clients = (ib.get("settings") or {}).get("clients") or []
+    if not clients or not clients[0].get("password"):
+        sys.exit(1)
+    certs = ((ib.get("streamSettings") or {}).get("tlsSettings") or {}).get("certificates") or []
+    if not certs or not certs[0].get("certificateFile") or not certs[0].get("keyFile"):
+        sys.exit(1)
+else:
+    if tx:
+        sys.exit(1)
+sys.exit(0)
+PYEOF
+}
+
+# --- 状态自愈（trojan-x 侧）：存量 Xray 安装的 state 里没有 trojanx 键，进管理菜单时从 config 的 trojan-x-in 入站回读，只填空缺、已有值不覆盖 ---
+trojanx_heal_state() {
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 检查 $XRAY_CONFIG：state 缺 trojanx 项时从配置里的 trojan-x-in 入站回读（开关/端口/密码/域名/回落），只填空缺"
+    return 0
+  fi
+  [[ -f "$XRAY_CONFIG" ]] || return 0
+  local out k v enabled="" port="" pw="" domain="" fb=""
+  out="$(python3 - "$XRAY_CONFIG" "$TROJANX_TAG" <<'PYEOF' 2>/dev/null || true
+import json, os, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+vals = {"enabled": "", "port": "", "password": "", "domain": "", "fallback": ""}
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") != sys.argv[2]:
+        continue
+    vals["enabled"] = "1"
+    vals["port"] = str(ib.get("port") or "")
+    clients = (ib.get("settings") or {}).get("clients") or []
+    if clients:
+        vals["password"] = str(clients[0].get("password") or "")
+    fbs = (ib.get("settings") or {}).get("fallbacks") or []
+    if fbs:
+        vals["fallback"] = str(fbs[0].get("dest") or "")
+    certs = ((ib.get("streamSettings") or {}).get("tlsSettings") or {}).get("certificates") or []
+    if certs:
+        base = os.path.basename(str(certs[0].get("certificateFile") or ""))
+        if base.endswith(".crt"):
+            vals["domain"] = base[:-4]
+    break
+for k in ("enabled", "port", "password", "domain", "fallback"):
+    print(k + "=" + vals[k])
+PYEOF
+)"
+  [[ -n "$out" ]] || return 0
+  while IFS='=' read -r k v; do
+    case "$k" in
+      enabled) enabled="$v";; port) port="$v";; password) pw="$v";; domain) domain="$v";; fallback) fb="$v";;
+    esac
+  done <<< "$out"
+  if [[ -z "$(get_state trojanx_enabled)" ]]; then
+    if [[ "$enabled" = "1" ]]; then
+      set_state trojanx_enabled 1; info "状态里没记录 trojan-x，已从配置回读为开启。"
+    else
+      set_state trojanx_enabled 0
+    fi
+  fi
+  if [[ "$(get_state trojanx_enabled)" = "1" ]]; then
+    if [[ -z "$(get_state trojanx_port)" && -n "$port" ]]; then set_state trojanx_port "$port"; info "状态里的 trojan-x 端口是空的，已从配置回读：$port"; fi
+    if [[ -z "$(get_state trojanx_password)" && -n "$pw" ]]; then set_state trojanx_password "$pw"; info "状态里的 trojan-x 密码是空的，已从配置回读并保存。"; fi
+    if [[ -z "$(get_state trojanx_domain)" && -n "$domain" ]]; then set_state trojanx_domain "$domain"; info "状态里的 trojan-x 域名是空的，已从证书路径回读：$domain"; fi
+    if [[ -z "$(get_state trojanx_fallback)" && -n "$fb" ]]; then set_state trojanx_fallback "$fb"; info "状态里的 trojan-x 回落是空的，已从配置回读：$fb"; fi
+  fi
+  return 0
+}
+
+trojanx_apply() { # trojanx_apply <on|off>：按 state 重建/移除 config 里的 trojan-x-in 入站（REALITY 入站及其他内容原样保留）-> 备份 -> 校验 -> 结构自检 -> 原子写 -> 在跑才重启
+  local mode="$1" tmp bak objf want=0
+  [[ "$mode" = "on" ]] && want=1
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] 备份 $XRAY_CONFIG，按状态 trojanx_enabled=$want 重建/移除 trojan-x-in 入站，校验后在跑才重启 xray"
+    return 0
+  fi
+  [[ -f "$XRAY_CONFIG" ]] || { error "没找到 $XRAY_CONFIG，Xray 可能还没安装。"; return 1; }
+  command -v python3 >/dev/null 2>&1 || { error "改 Xray 配置需要 python3，未找到，已中止（配置没动）。"; return 1; }
+  xray_heal_config; xray_heal_state; trojanx_heal_state
+  objf="$(mktemp)"
+  if [[ "$mode" = "on" ]]; then
+    local port pw domain
+    port="$(get_state trojanx_port)"; pw="$(get_state trojanx_password)"; domain="$(get_state trojanx_domain)"
+    [[ -n "$domain" ]] || domain="$(get_state domain)"
+    valid_port "$port" || { error "trojan-x 端口无效（状态值：${port:-空}），已中止。"; rm -f "$objf"; return 1; }
+    [[ -n "$pw" ]] || { error "trojan-x 密码为空，已中止。"; rm -f "$objf"; return 1; }
+    [[ -n "$domain" ]] || { error "trojan-x 域名为空，已中止。"; rm -f "$objf"; return 1; }
+    trojanx_inbound_json "$port" "$pw" "$domain" "$(get_state trojanx_fallback)" > "$objf" \
+      || { error "生成 trojan-x 入站失败，已中止（配置没动）。"; rm -f "$objf"; return 1; }
+  fi
+  bak="$(backup_file "$XRAY_CONFIG" "xray-trojanx")"; [[ -n "$bak" ]] && info "改 trojan-x 入站前已备份原配置：$bak"
+  tmp="$(mktemp)"
+  if ! python3 - "$XRAY_CONFIG" "$objf" "$tmp" "$TROJANX_TAG" <<'PYEOF'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+raw = open(sys.argv[2]).read().strip()
+ibs = [i for i in (cfg.get("inbounds") or []) if i.get("tag") != sys.argv[4]]
+if raw:
+    ibs.append(json.loads(raw))
+cfg["inbounds"] = ibs
+with open(sys.argv[3], "w") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+PYEOF
+  then
+    error "重建 Xray 配置失败，原配置没动。"; rm -f "$tmp" "$objf"; return 1
+  fi
+  rm -f "$objf"
+  validate_json "$tmp" || { error "改完的 Xray 配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
+  trojanx_config_structure_ok "$tmp" "$want" || { error "改完的配置结构自检没过（trojan 入站层级/密码/证书路径不对），原配置没动。"; rm -f "$tmp"; return 1; }
+  atomic_write "$XRAY_CONFIG" "$tmp"; rm -f "$tmp"
+  if xray_running; then
+    if systemctl restart xray.service 2>/dev/null; then info "Xray 已重启，trojan-x 改动生效。"
+    else error "Xray 重启失败：配置已写入但可能没生效，请查 systemctl status xray.service。"; return 1; fi
+  fi
+}
+
+trojanx_client_config() { # trojanx_client_config <域名> <密码> <端口>（参数可空，空了从 state 回读）
+  local domain="${1:-}" password="${2:-}" port="${3:-}" name uri png missing=""
+  trojanx_heal_state
+  if [[ "$(get_state trojanx_enabled)" != "1" ]]; then
+    error "trojan-x 未开启，已拒绝生成客户端配置（先在 trojan-x 管理里开启）。"
+    return 1
+  fi
+  [[ -n "$domain" ]] || domain="$(get_state trojanx_domain)"
+  [[ -n "$domain" ]] || domain="$(get_state domain)"
+  [[ -n "$password" ]] || password="$(get_state trojanx_password)"
+  [[ -n "$port" ]] || port="$(get_state trojanx_port)"
+  [[ -n "$domain" ]] || missing="${missing}域名 "
+  [[ -n "$password" ]] || missing="${missing}密码 "
+  [[ -n "$port" ]] || missing="${missing}端口 "
+  if [[ -n "$missing" ]]; then
+    error "trojan-x 客户端配置缺关键项：${missing}——已拒绝生成分享链接和二维码。"
+    return 1
+  fi
+  name="$(node_name Trojan "$domain")"
+  uri="trojan://${password}@${domain}:${port}?sni=${domain}#${name}"
+  png="${VPS_TOOLS_CLIENTS}/trojanx-${domain}.png"
+  printf '%s\n' "$uri" > "${VPS_TOOLS_CLIENTS}/trojanx-${domain}.txt"; chmod 600 "${VPS_TOOLS_CLIENTS}/trojanx-${domain}.txt"
+  set_state trojanx_uri "$uri"
+  echo "trojan-x 客户端名称：$name"; echo "分享链接：$uri"; echo "注意：这是 Xray 内置 Trojan 入站（trojan-x），和独立 Trojan-GFW 是两套，链接别混用。"
+  show_qr "$uri" "$png"
+}
+
+trojanx_enable() { # 管理菜单项：开启 trojan-x（补齐端口/密码/证书/回落后 apply on，再重出客户端配置）
+  step "开启 trojan-x（Xray 内置 Trojan 入站）"
+  xray_installed || { error "Xray 还没安装，先装 Xray 再开 trojan-x。"; return 1; }
+  trojanx_heal_state
+  local domain port pw fb
+  domain="$(get_state trojanx_domain)"; [[ -n "$domain" ]] || domain="$(get_state domain)"
+  [[ -n "$domain" ]] || { error "域名未设置，先在域名与 SSL 菜单里设域名。"; return 1; }
+  port="$(get_state trojanx_port)"
+  if [[ -z "$port" ]]; then
+    read -rp "trojan-x 端口（默认 $TROJANX_DEFAULT_PORT）： " port
+    port="${port:-$TROJANX_DEFAULT_PORT}"
+  fi
+  valid_port "$port" || { error "端口无效。"; return 1; }
+  [[ "$port" != "$(get_state xray_port)" ]] || { error "trojan-x 端口不能和 Xray 端口相同。"; return 1; }
+  # 已开启时端口本来就被 Xray 自己占着，不算冲突；未开启时被占就拒绝（不自动改、不杀进程）
+  if [[ "$(get_state trojanx_enabled)" != "1" ]] && port_listening "$port" tcp; then
+    error "端口 $port 已被占用，不自动改、不杀进程。"; return 1
+  fi
+  pw="$(get_state trojanx_password)"
+  if [[ -z "$pw" ]]; then pw="$(password_prompt trojan-x)"; fi
+  # trojan-x 用真 TLS：证书不在就走现成 ACME 流程（和向导同口径），还不行就开不了
+  if [[ ! -f "${VPS_TOOLS_CERTS}/${domain}.crt" || ! -f "${VPS_TOOLS_CERTS}/${domain}.key" ]]; then
+    install_cert_for_domain "$domain" || { error "证书未就绪，trojan-x 开不了。"; return 1; }
+  fi
+  fb="$(get_state trojanx_fallback)"
+  if [[ -z "$fb" ]]; then fb="$(trojanx_fallback_pick)"; fi
+  set_state trojanx_domain "$domain"; set_state trojanx_port "$port"; set_state trojanx_password "$pw"; set_state trojanx_fallback "$fb"; set_state trojanx_enabled 1
+  trojanx_apply on || { set_state trojanx_enabled 0; return 1; }
+  info "trojan-x 已开启：$domain:$port（回落：${fb:-无}）"
+  trojanx_client_config "$domain" "$pw" "$port"
+}
+
+trojanx_disable() { # 管理菜单项：关闭 trojan-x（密码/端口保留，下次开启继续用；旧链接文件删掉防误导）
+  step "关闭 trojan-x"
+  confirm "确认关闭 trojan-x 入站吗？（密码和端口保留，下次开启继续用）" || return 0
+  trojanx_apply off || return 1
+  set_state trojanx_enabled 0
+  local domain; domain="$(get_state trojanx_domain)"
+  if [[ -n "$domain" ]]; then rm -f "${VPS_TOOLS_CLIENTS}/trojanx-${domain}.txt" "${VPS_TOOLS_CLIENTS}/trojanx-${domain}.png"; fi
+  set_state trojanx_uri ""
+  info "trojan-x 已关闭。"
+}
+
+trojanx_change_password() { # 管理菜单项：改密码（开启中就 apply 重建入站并重出链接；没开启只存 state，开启时生效）
+  local pw; pw="$(password_prompt trojan-x)"
+  set_state trojanx_password "$pw"
+  if [[ "$(get_state trojanx_enabled)" = "1" ]]; then
+    trojanx_apply on || return 1
+    trojanx_client_config "$(get_state trojanx_domain)" "$pw" "$(get_state trojanx_port)"
+  else
+    info "密码已保存，trojan-x 开启时生效。"
+  fi
+}
+
+trojanx_manage_menu() {
+  if xray_installed; then trojanx_heal_state; fi
+  while true; do
+    clear 2>/dev/null || true
+    echo "== 管理 trojan-x（Xray 内置 Trojan 入站） =="
+    echo "状态：$([[ "$(get_state trojanx_enabled)" = "1" ]] && echo 已开启 || echo 未开启)  端口：$(get_state trojanx_port)  回落：$(get_state trojanx_fallback)"
+    echo "1) 客户端配置（URI/二维码）"
+    echo "2) 开启 trojan-x"
+    echo "3) 关闭 trojan-x"
+    echo "4) 改密码"
+    echo "0) 返回"
+    read -rp "选： " c
+    case "$c" in
+      1) trojanx_client_config "$(get_state trojanx_domain)" "$(get_state trojanx_password)" "$(get_state trojanx_port)"; pause;;
+      2) trojanx_enable; pause;;
+      3) trojanx_disable; pause;;
+      4) trojanx_change_password; pause;;
+      0) return 0;;
+      *) echo "无效选项。";;
+    esac
+  done
+}
+
 # WARP 联动：Xray 原生出站路由，指定域名走 WARP（见 warp.sh 的 warp_xray_link）
 xray_add_warp_outbound() { # xray_add_warp_outbound <域名列表，逗号分隔>
   warn "Xray 原生出站路由联动：需在 config.json 加 warp 出站 + routing 规则，改前先备份配置。"
@@ -249,16 +553,16 @@ xray_uninstall() {
   echo "将删：$XRAY_BIN、$XRAY_CONFIG、$XRAY_SERVICE"; echo "保留：证书、/opt/vps-tools/、其他协议"
   confirm "确认卸载 Xray 吗？" || return 1
   if [[ "$DRY_RUN" != "1" ]]; then systemctl disable --now xray.service 2>/dev/null || true; rm -f "$XRAY_BIN" "$XRAY_CONFIG" "$XRAY_SERVICE"; systemctl daemon-reload; fi
-  set_state xray_installed 0; info "Xray 已卸载。"
+  set_state xray_installed 0; set_state trojanx_enabled 0; info "Xray 已卸载。"
 }
 
 xray_manage_menu() {
   # 老装进菜单先自愈：serverNames 收敛 + shortIds 去空值/旧模式换随机（幂等，有改动才备份+重启），
   # 再把 state 里缺的端口/UUID/SNI/公钥从配置回读补齐，菜单顶部端口和生成链接才有真值可用
-  if xray_installed; then xray_heal_config; xray_heal_state; fi
+  if xray_installed; then xray_heal_config; xray_heal_state; trojanx_heal_state; fi
   while true; do
     clear 2>/dev/null || true
-    echo "== 管理 Xray =="; echo "已安装：$(xray_installed && echo 是 || echo 否)  运行：$(xray_running && echo 运行中 || echo 未运行)  端口：$(get_state xray_port)"
+    echo "== 管理 Xray =="; echo "已安装：$(xray_installed && echo 是 || echo 否)  运行：$(xray_running && echo 运行中 || echo 未运行)  端口：$(get_state xray_port)  trojan-x：$([[ "$(get_state trojanx_enabled)" = "1" ]] && echo "开($(get_state trojanx_port))" || echo 关)"
     echo "1) 查看状态"
     echo "2) 启动"
     echo "3) 停止"
@@ -268,6 +572,7 @@ xray_manage_menu() {
     echo "7) 客户端配置（URI/二维码）"
     echo "8) 检查修复"
     echo "9) 卸载"
+    echo "10) trojan-x 管理（Xray 内置 Trojan 入站）"
     echo "0) 返回"
     read -rp "选： " c
     case "$c" in
@@ -278,6 +583,7 @@ xray_manage_menu() {
       7) xray_client_config "$(get_state domain)" "$(get_state xray_port)"; pause;;
       8) xray_installed && validate_json "$XRAY_CONFIG" && info "配置校验通过。" || error "配置或安装有问题，见诊断菜单。"; pause;;
       9) xray_uninstall; pause;;
+      10) trojanx_manage_menu;;
       0) return 0;;
       *) echo "无效选项。";;
     esac
