@@ -1221,6 +1221,33 @@ for _ci, _cc in enumerate(["AA", "BB", "CC", "DD", "EE", "FF"]):
 _rkw = m.pool_ranking(_wide, _wtypes)
 assert len(_rkw) == 100 and _rkw[-1]["rank"] == 100
 print("VG_RANKING_TOTAL_OK")
+# 当前节点掉出候选池：强制补入并标 current。属性取连接时元数据；
+# 无类型信息时清洁度/运营商置空、无实测值置 None，且整组不在榜时
+# 按分组序（偏好国在前、其余国家码序）新建组——MX 排在 KR 之后
+_curnode = {"hostname": "mx-live", "ip": "203.0.113.60", "score": 777,
+            "speed": 8000, "country_code": "MX"}
+_rkcur = m.pool_ranking(_rnodes, _rtypes, current_ip="203.0.113.60",
+                        pref_country="JP", current_node=_curnode)
+assert [e["hostname"] for e in _rkcur] == ["jp-fast", "jp-slow", "au-mid", "kr-low", "mx-live"], [e["hostname"] for e in _rkcur]
+_mxe = _rkcur[-1]
+assert _mxe.get("current") is True and _mxe["rank"] == 5 and _mxe["score"] == 777 and _mxe["speed"] == 8000
+assert _mxe["clean"] is None and _mxe["tier"] is None and _mxe["latency_ms"] is None and _mxe["loss_pct"] is None and _mxe["isp"] == ""
+print("VG_RANKING_FORCE_CURRENT_OK")
+# 补入行带实测值与类型信息：按延迟插回本国分组内，清洁度正常计算
+_curnode2 = {"hostname": "kr-live", "ip": "203.0.113.61", "score": 55,
+             "speed": 3000, "country_code": "KR", "latency_ms": 12.0, "loss_pct": 0.0}
+_rtypes2 = dict(_rtypes)
+_rtypes2["203.0.113.61"] = dict(RES_FULL)
+_rkcur2 = m.pool_ranking(_rnodes, _rtypes2, current_ip="203.0.113.61",
+                         pref_country="JP", current_node=_curnode2)
+assert [e["hostname"] for e in _rkcur2] == ["jp-fast", "jp-slow", "au-mid", "kr-live", "kr-low"], [e["hostname"] for e in _rkcur2]
+assert _rkcur2[3].get("current") is True and _rkcur2[3]["clean"] == 100 and _rkcur2[3]["latency_ms"] == 12.0
+print("VG_RANKING_FORCE_CURRENT2_OK")
+# 当前节点本就在榜：不重复补入、current 只标一处
+_rkdup = m.pool_ranking(_rnodes, _rtypes, current_ip="203.0.113.51",
+                        pref_country="JP", current_node=_rnodes[0])
+assert len(_rkdup) == 4 and sum(1 for e in _rkdup if e.get("current")) == 1
+print("VG_RANKING_NO_DUP_CURRENT_OK")
 _capst = {}
 _real_ws = m.write_status
 m.write_status = lambda st: _capst.update(st)
@@ -1522,6 +1549,9 @@ check "单测 候选排序新口径（实测延迟优先、同延迟比清洁分
 check "单测 扁平榜单：偏好国在前/国家内延迟序/字段完整" "grep -q VG_RANKING_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 榜单每国上限 20 条" "grep -q VG_RANKING_LIMIT_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 榜单总量上限 100 条" "grep -q VG_RANKING_TOTAL_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 当前节点掉出候选池强制补入榜单" "grep -q VG_RANKING_FORCE_CURRENT_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 补入行带实测值按延迟插回本国分组" "grep -q VG_RANKING_FORCE_CURRENT2_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 当前节点在榜不重复补入" "grep -q VG_RANKING_NO_DUP_CURRENT_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 status 带池刷新时间与榜单" "grep -q VG_STATUS_FIELDS_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 手动刷新信号：触发一次且删文件、日志留痕" "grep -q VG_REFRESH_REQ_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 ping 输出解析（10 次平均/汇总丢包）" "grep -q VG_PING_PARSE_OK /tmp/vps-tools-vpngate-unit.out"
@@ -2047,6 +2077,12 @@ check "控制台轮询失败不停摆（间隔轮询保留）" "grep -q 'setInte
 check "控制台操作成功清对应槽位且开关随轮询回真值" "grep -q \"clearErr('route-err')\" lib/vpngate_console.py && grep -q \"clearErr('enabled-err')\" lib/vpngate_console.py && grep -q \"clearErr('country-err')\" lib/vpngate_console.py && grep -q 'j.settings.route_all' lib/vpngate_console.py && grep -q 'j.settings.enabled' lib/vpngate_console.py"
 check "总览刷新错误槽紧挨刷新按钮（pool-err 槽位与写入点）" "grep -q 'pool-err' lib/vpngate_console.py && grep -q \"getElementById('pool-err')\" lib/vpngate_console.py"
 check "总览网关状态徽章与标题同行（不再另起一行）" "grep -q '<h2>网关状态 <span id=\"ov-state\">' lib/vpngate_console.py && ! grep -q '<div class=\"rowline\"><span id=\"ov-state\">' lib/vpngate_console.py"
+check "总览已删事件卡（总览无、日志页保留完整事件列表）" "! grep -q '最近事件' lib/vpngate_console.py && ! grep -q '最近一次漂移' lib/vpngate_console.py && grep -q 'def logs_body' lib/vpngate_console.py && grep -q '_event_rows(shown, LOG_PAGE_LIMIT)' lib/vpngate_console.py"
+check "排名表横滚只在卡内（rank-wrap 容器 + overflow-x:auto + 表格 min-width）" "grep -qF '.rank-wrap{overflow-x:auto' lib/vpngate_console.py && grep -qF 'table.rank{width:100%;min-width:660px' lib/vpngate_console.py"
+check "页面级横向溢出收口（html/body overflow-x + 卡片 overflow:hidden）" "grep -qF 'html,body{overflow-x:hidden;overflow-x:clip}' lib/vpngate_console.py && grep -qF 'margin-bottom:12px;overflow:hidden' lib/vpngate_console.py"
+check "国家下拉取消复位与轮询护栏（取消回调复位 + 弹窗打开时轮询不碰下拉）" "grep -q 'function cancelConfirm' lib/vpngate_console.py && grep -qF '_modalCancelCb=cancelCb||null' lib/vpngate_console.py && grep -qF 'function(){sel.value=curCountry;}' lib/vpngate_console.py && grep -qF \"getElementById('m-box').style.display!=='block'\" lib/vpngate_console.py"
+check "节点池概览行口径（池总数原样、住宅数加「可用」标注）" "grep -q '住宅节点总数（池' lib/vpngate_console.py && grep -qF '可用 <b>%s</b> 个' lib/vpngate_console.py && ! grep -q '池共' lib/vpngate_console.py"
+check "时间成对文案不拆行（刷新行两行对齐 + 状态/日志时间 nowrap）" "grep -qF '.ref-lab{display:inline-block;width:3em}' lib/vpngate_console.py && grep -q 'ref-line' lib/vpngate_console.py && grep -q 'mono small nw' lib/vpngate_console.py && grep -q 'mono small mut nw' lib/vpngate_console.py"
 check "控制台节点池独立成页（/nodes 路由、标签顺序总览/节点/控制/日志）" "grep -q 'def nodes_body' lib/vpngate_console.py && grep -q '(\"/\", \"总览\"), (\"/nodes\", \"节点\"), (\"/control\", \"控制\"), (\"/logs\", \"日志\")' lib/vpngate_console.py && grep -q 'path == \"/nodes\"' lib/vpngate_console.py"
 check "控制台手动切换接口与信号（switch-node + switch.request）" "grep -q '/api/switch-node' lib/vpngate_console.py && grep -q 'switch.request' lib/vpngate_console.py && grep -q 'def request_switch_node' lib/vpngate_console.py"
 check "守护进程手动切换与驻留（handle_switch_request + manual_ip）" "grep -q 'def handle_switch_request' lib/vpngate.py && grep -q 'SWITCH_REQUEST_PATH' lib/vpngate.py && grep -q 'manual_ip' lib/vpngate.py && grep -q '手动指定节点' lib/vpngate.py && grep -q '已回落自动选择' lib/vpngate.py"
@@ -2169,6 +2205,7 @@ if phase == "stub":
     assert st == 200 and "203.0.113.9" in body and "住宅 IP" in body; print("S_OVERVIEW")
     assert '<h2>网关状态 <span id="ov-state">' in body; print("S_STATE_BADGE_INLINE")
     assert '节点池' not in body and 'class="rank"' not in body; print("S_OVERVIEW_NO_POOL")
+    assert '最近事件' not in body and '最近一次漂移' not in body; print("S_OVERVIEW_NO_EVENTS")
     assert body.index('href="/"') < body.index('href="/nodes"') \
         < body.index('href="/control"') < body.index('href="/logs"'); print("S_TABS_ORDER")
     csrf = csrf_of(body)
@@ -2185,8 +2222,10 @@ if phase == "stub":
     assert json.loads(body)["ok"] is True; print("S_ENABLED")
     st, _, body = req(op, "GET", base + "/nodes")
     assert "更新于" in body and "下次" in body and "立即刷新" in body; print("S_POOL_TIMES")
+    assert 'class="ref-line"' in body and 'class="ref-lab"' in body; print("S_REF_LINES")
     assert 'id="pool-err"' in body; print("S_ERR_POOL_SLOT")
     assert "198.51.100.21" in body and "清洁度" in body and "干净" in body and "中等" in body; print("S_RANK_TABLE")
+    assert 'class="rank-wrap"' in body; print("S_RANK_WRAP")
     assert "高风险" in body and 'class="cur"' in body; print("S_RANK_CURRENT")
     assert "实测延迟" in body and "官方速度" in body and "官方分" in body; print("S_RANK_COLS")
     assert "12 ms" in body and "96 Mbps" in body and "120 Mbps" in body and "10%" in body and "丢包率" in body; print("S_RANK_MEASURED")
@@ -2197,6 +2236,7 @@ if phase == "stub":
     assert "pool-cc-filter" in body and "ccApply" in body and 'id="cc-clear"' in body; print("S_CHIP_FILTER_JS")
     assert 'id="ccf-btn"' not in body and "ccf-box" not in body and "ms-panel" not in body; print("S_CHIP_NO_OLD")
     assert "<b>8</b> 个 · <b>2</b> 个国家" in body; print("S_CHIP_OVERVIEW")
+    assert '可用 <b>8</b> 个 · <b>2</b> 个国家' in body and '住宅节点总数（池 90）' in body; print("S_POOL_OVERVIEW_COPY")
     assert "权威分" in body and "Scamalytics" in body and ">95<" in body; print("S_RANK_EXT")
     assert 'class="sortable"' in body and 'data-s-lat' in body and 'data-k="loss"' in body; print("S_SORT_UI")
     assert '排序仅影响显示' in body and 'data-ip="198.51.100.21"' in body; print("S_SORT_NOTE")
@@ -2208,6 +2248,10 @@ if phase == "stub":
     assert json.loads(body)["ok"] is False; print("S_SWITCH_REJECT")
     st, _, body = req(op, "GET", base + "/control")
     assert "127.0.0.1:17928" in body; print("S_CONTROL_PORT")
+    assert body.index('<h2>出口国家</h2>') < body.index('<h2>全量接线总开关</h2>') \
+        < body.index('<h2>网关启停</h2>'); print("S_CONTROL_ORDER")
+    assert 'function cancelConfirm' in body and 'function(){sel.value=curCountry;}' in body; print("S_COUNTRY_CANCEL_RESET")
+    assert "getElementById('m-box').style.display!=='block'" in body; print("S_COUNTRY_POLL_GUARD")
     assert body.index('id="route-err"') < body.index('开：经 Xray'); print("S_ERR_ROUTE_IN_ROW")
     assert body.index('id="enabled-err"') < body.index('停用后隧道拆除'); print("S_ERR_ENABLED_IN_ROW")
     assert body.index('id="country-err"') < body.index('id="country-note"'); print("S_ERR_COUNTRY_SLOT")
@@ -2385,7 +2429,7 @@ json.dump(st, open('data/status.json', 'w'))"
   python3 /tmp/vpngate-console-driver.py stub http://127.0.0.1:18793
   kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
 ) >/tmp/vps-tools-console-a.out 2>&1
-for m in S_UNAUTH_PAGE S_UNAUTH_API S_LOGIN_WRONG S_MUST_REDIRECT S_MUST_BLOCK_PAGE S_MUST_BLOCK_API S_CHANGE_SHORT S_CHANGE_MISMATCH S_CHANGE_OK S_OVERVIEW S_STATE_BADGE_INLINE S_OVERVIEW_NO_POOL S_TABS_ORDER S_CSRF_PRESENT S_CSRF_REJECT S_ROUTE_ON S_ROUTE_OFF S_COUNTRY S_ENABLED S_POOL_TIMES S_ERR_POOL_SLOT S_RANK_TABLE S_RANK_CURRENT S_RANK_COLS S_RANK_MEASURED S_CHIP_UI S_CHIP_COUNTS S_CHIP_ORDER S_CHIP_CURRENT S_CHIP_FILTER_JS S_CHIP_NO_OLD S_CHIP_OVERVIEW S_RANK_EXT S_SORT_UI S_SORT_NOTE S_REFRESH_POST S_SWITCH_OK S_SWITCH_REJECT S_CONTROL_PORT S_ERR_ROUTE_IN_ROW S_ERR_ENABLED_IN_ROW S_ERR_COUNTRY_SLOT S_ERR_AUTOCLEAR S_ERR_CLEAR_ON_OK S_LOGS_ALL S_LOGS_ERROR S_LOGS_SWITCH S_LOGS_APPLY S_LOGOUT S_OLD_PW_DEAD S_NEW_PW_OK DRIVER_STUB_DONE; do
+for m in S_UNAUTH_PAGE S_UNAUTH_API S_LOGIN_WRONG S_MUST_REDIRECT S_MUST_BLOCK_PAGE S_MUST_BLOCK_API S_CHANGE_SHORT S_CHANGE_MISMATCH S_CHANGE_OK S_OVERVIEW S_STATE_BADGE_INLINE S_OVERVIEW_NO_POOL S_OVERVIEW_NO_EVENTS S_TABS_ORDER S_CSRF_PRESENT S_CSRF_REJECT S_ROUTE_ON S_ROUTE_OFF S_COUNTRY S_ENABLED S_POOL_TIMES S_REF_LINES S_ERR_POOL_SLOT S_RANK_TABLE S_RANK_WRAP S_RANK_CURRENT S_RANK_COLS S_RANK_MEASURED S_CHIP_UI S_CHIP_COUNTS S_CHIP_ORDER S_CHIP_CURRENT S_CHIP_FILTER_JS S_CHIP_NO_OLD S_CHIP_OVERVIEW S_POOL_OVERVIEW_COPY S_RANK_EXT S_SORT_UI S_SORT_NOTE S_REFRESH_POST S_SWITCH_OK S_SWITCH_REJECT S_CONTROL_PORT S_CONTROL_ORDER S_COUNTRY_CANCEL_RESET S_COUNTRY_POLL_GUARD S_ERR_ROUTE_IN_ROW S_ERR_ENABLED_IN_ROW S_ERR_COUNTRY_SLOT S_ERR_AUTOCLEAR S_ERR_CLEAR_ON_OK S_LOGS_ALL S_LOGS_ERROR S_LOGS_SWITCH S_LOGS_APPLY S_LOGOUT S_OLD_PW_DEAD S_NEW_PW_OK DRIVER_STUB_DONE; do
   check "控制台桩验 $m" "grep -q '^$m\$' /tmp/vps-tools-console-a.out"
 done
 check "控制台点刷新确实写出 refresh.request 信号文件" "test -f /tmp/vps-tools-console-a/data/refresh.request"

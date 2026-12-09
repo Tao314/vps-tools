@@ -475,7 +475,8 @@ CSS = """
 --text-muted:#98A2B3;--bg-page:#F5F6F8;--bg-card:#FFFFFF;--bg-secondary:#F3F4F6;--border:#EAECF0;
 --success:#07845B;--success-bg:#ECFDF3;--warning:#B45309;--warning-bg:#FFFBEB;
 --danger:#DC2626;--danger-bg:#FEF2F2;--info:#1D4ED8}
-*{box-sizing:border-box}body{margin:0;background:var(--bg-page);color:var(--text-primary);
+*{box-sizing:border-box}html,body{overflow-x:hidden;overflow-x:clip}
+body{margin:0;background:var(--bg-page);color:var(--text-primary);
 font:13px/1.55 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
 a{color:var(--primary);text-decoration:none}
 .topbar{position:sticky;top:0;background:var(--bg-card);border-bottom:1px solid var(--border);
@@ -486,7 +487,7 @@ padding:6px 12px;overflow-x:auto}
 .tabs a{padding:6px 14px;border-radius:8px;color:var(--text-secondary);font-size:14px;white-space:nowrap}
 .tabs a.on{background:var(--primary-bg);color:var(--primary);font-weight:600}
 .wrap{max-width:1080px;margin:0 auto;padding:12px}
-.card{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:12px}
+.card{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:12px;overflow:hidden}
 .card h2{font-size:14px;font-weight:600;margin:0 0 8px}
 .card h2 .badge{margin-left:6px}
 .badge{display:inline-block;min-height:24px;padding:4px 8px;border-radius:6px;font-size:12px;
@@ -517,7 +518,11 @@ input.err-b{border-color:var(--danger)}
 .switch[aria-checked="true"] .sw-track::after{left:23px}
 .rowline{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border)}
 .rowline:last-child{border-bottom:0}
-table.rank{width:100%;border-collapse:collapse;font-size:12px}
+.nw{white-space:nowrap}
+.ref-line{display:block;white-space:nowrap}
+.ref-lab{display:inline-block;width:3em}
+.rank-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+table.rank{width:100%;min-width:660px;border-collapse:collapse;font-size:12px}
 table.rank th{color:var(--text-secondary);font-weight:500;text-align:left;
 padding:6px 4px;border-bottom:1px solid var(--border)}
 table.rank td{padding:6px 4px;border-bottom:1px solid var(--border)}
@@ -539,6 +544,7 @@ border-radius:4px;padding:1px 4px}
 ul.ev{list-style:none;margin:0;padding:0}
 ul.ev li{padding:8px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:baseline}
 ul.ev li:last-child{border-bottom:0}
+ul.ev li>span:last-child{min-width:0;overflow-wrap:anywhere}
 .empty{color:var(--text-muted);font-size:12px;padding:24px 12px;text-align:center}
 #toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#344054;color:#fff;
 font-size:12px;border-radius:8px;padding:10px 12px;display:none;z-index:50;max-width:90vw}
@@ -566,15 +572,16 @@ return fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CS
 body:JSON.stringify(data)}).then(function(r){return r.json().then(function(j){return {st:r.status,j:j};});})
 .then(function(x){if(btn){btn.disabled=false;}return x;})
 .catch(function(e){if(btn){btn.disabled=false;}return {st:0,j:{ok:false,error:'网络错误'}};});}
-var _modalCb=null;
-function showConfirm(title,text,okText,danger,cb){document.getElementById('m-title').textContent=title;
+var _modalCb=null,_modalCancelCb=null;
+function showConfirm(title,text,okText,danger,cb,cancelCb){document.getElementById('m-title').textContent=title;
 document.getElementById('m-text').textContent=text;var ok=document.getElementById('m-ok');
-ok.textContent=okText;ok.className='btn'+(danger?' danger':'');_modalCb=cb;
+ok.textContent=okText;ok.className='btn'+(danger?' danger':'');_modalCb=cb;_modalCancelCb=cancelCb||null;
 document.getElementById('m-mask').style.display='block';document.getElementById('m-box').style.display='block';
 document.getElementById('m-cancel').focus();}
 function hideConfirm(){document.getElementById('m-mask').style.display='none';
-document.getElementById('m-box').style.display='none';_modalCb=null;}
-document.addEventListener('keydown',function(e){if(e.key==='Escape'){hideConfirm();}});
+document.getElementById('m-box').style.display='none';_modalCb=null;_modalCancelCb=null;}
+function cancelConfirm(){var c=_modalCancelCb;hideConfirm();if(c){c();}}
+document.addEventListener('keydown',function(e){if(e.key==='Escape'){cancelConfirm();}});
 function badgeHTML(state,cc){if(state==='up')return '<span class="badge ok">运行中'+(cc?' · '+cc:'')+'</span>';
 if(state==='switching')return '<span class="badge warn">切换中</span>';
 if(state==='down')return '<span class="badge err">已断开</span>';
@@ -595,7 +602,7 @@ MODAL_HTML = """
 <div class="modal-mask" id="m-mask"></div>
 <div class="modal" id="m-box" role="dialog" aria-modal="true">
 <h3 id="m-title"></h3><div class="sec" id="m-text"></div>
-<div class="acts"><button class="btn lv2" id="m-cancel" onclick="hideConfirm()">取消</button>
+<div class="acts"><button class="btn lv2" id="m-cancel" onclick="cancelConfirm()">取消</button>
 <button class="btn" id="m-ok" onclick="if(_modalCb){var cb=_modalCb;hideConfirm();cb();}">确认</button></div></div>
 <div id="toast"></div>
 """
@@ -692,13 +699,15 @@ def _event_rows(events, limit):
     for e in events[:limit]:
         cls, label = EVENT_BADGE.get(e["cls"], ("", "信息"))
         rows.append(
-            '<li><span class="mono small mut">%s</span>'
+            '<li><span class="mono small mut nw">%s</span>'
             '<span class="badge %s">%s</span><span>%s</span></li>'
             % (esc(e["time"][5:]), cls, label, esc(e["text"])))
     return '<ul class="ev">%s</ul>' % "".join(rows)
 
 
-def overview_body(status, stale, settings, events):
+def overview_body(status, stale, settings):
+    # 总览只留网关状态 / 当前出口两卡；事件只在日志页展示一处，
+    # 总览不再重复（用户 2026-12-09 定）。
     parts = []
     if stale:
         parts.append(
@@ -715,7 +724,7 @@ def overview_body(status, stale, settings, events):
     state_card = """
 <div class="card"><h2>网关状态 <span id="ov-state">%s</span></h2>
 <div class="rowline"><span class="sec">当前节点</span><span class="mono" id="ov-node">%s</span></div>
-<div class="rowline"><span class="sec">状态更新时间</span><span class="mono small">%s</span></div>
+<div class="rowline"><span class="sec">状态更新时间</span><span class="mono small nw">%s</span></div>
 %s</div>""" % (
         _badge_html(state, country_name(exit_.get("country_code")) if exit_ else ""),
         esc(node_txt), esc(upd_txt),
@@ -734,17 +743,9 @@ def overview_body(status, stale, settings, events):
     else:
         exit_card = ('<div class="card"><h2>当前出口</h2>'
                      '<div class="empty">暂无出口（隧道未建立）</div></div>')
-    last_switch = (status or {}).get("last_switch_at")
-    ls_txt = now_str(last_switch) if isinstance(last_switch, (int, float)) else "—"
-    ev_card = """
-<div class="card"><h2>最近事件</h2>
-<div class="rowline"><span class="sec">最近一次漂移</span><span class="mono small">%s</span></div>
-%s<div style="margin-top:8px"><a class="btn lv3" href="/logs">查看全部日志</a></div></div>""" % (
-        esc(ls_txt), _event_rows(events, 5) if events is not None
-        else '<div class="empty">日志文件读不到</div>')
-    parts.append('<div class="grid"><div class="grid-col">%s%s</div>'
-                 '<div class="grid-col">%s</div></div>'
-                 % (state_card, exit_card, ev_card))
+    parts.append('<div class="grid" style="grid-template-columns:1fr">'
+                 '<div class="grid-col">%s%s</div></div>'
+                 % (state_card, exit_card))
     parts.append("""<script>
 window.onStatus=function(j){var s=document.getElementById('ov-state');
 if(s){s.innerHTML=badgeHTML(j.daemon_down?'none':j.state,j.exit_country_name);}
@@ -756,7 +757,8 @@ if(ip&&j.exit){ip.textContent=j.exit.ip;}};
 
 def nodes_body(status, stale, settings):
     # 节点页（/nodes）：节点池卡 = 刷新行（更新于/下次 + 立即刷新）→ 概览
-    # 行（住宅总数 · 国家数）→ 国家 Chip 流（分布与过滤合一）→ 排名表；
+    # 行（住宅总数 · 可用数 · 国家数）→ 国家 Chip 流（分布与过滤
+    # 合一）→ 排名表；
     # 总览只留概览信息，同一信息只出现一次（用户 2026-12-09 IA 定案）。
     parts = []
     if stale:
@@ -790,7 +792,7 @@ def nodes_body(status, stale, settings):
                   % "".join(chips)) if chips else ""
     overview_row = """
 <div class="rowline"><span class="sec">住宅节点总数（池 %s）</span>
-<span style="margin-left:auto"><b>%s</b> 个 · <b>%s</b> 个国家</span></div>""" % (
+<span style="margin-left:auto">可用 <b>%s</b> 个 · <b>%s</b> 个国家</span></div>""" % (
         esc((status or {}).get("pool_total", "—")),
         esc(sum(pool.values()) if pool else 0), esc(len(pool)))
     refreshed = (status or {}).get("pool_refreshed_at")
@@ -800,9 +802,11 @@ def nodes_body(status, stale, settings):
     ref_txt = now_str(refreshed) if ref_seed else "—"
     next_txt = (now_str(next_ref)
                 if isinstance(next_ref, (int, float)) and next_ref > 0 else "—")
+    # 刷新行：更新于 / 下次 上下两行、标签固定宽（3em）、两个时间
+    # 纵向对齐，不再前后串成一行（用户 2026-12-09 定）。
     refresh_row = """
-<div class="rowline"><span class="sec">更新于 <span class="mono" id="pool-refreshed">%s</span>
-· 下次 <span class="mono" id="pool-next">%s</span></span>
+<div class="rowline"><span class="sec"><span class="ref-line"><span class="ref-lab">更新于</span> <span class="mono" id="pool-refreshed">%s</span></span>
+<span class="ref-line"><span class="ref-lab">下次</span> <span class="mono" id="pool-next">%s</span></span></span>
 <button class="btn lv2" id="pool-refresh-btn" type="button"
 style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新</button>
 <span class="ferr" id="pool-err" style="margin-top:0"></span></div>""" % (
@@ -855,10 +859,13 @@ style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新<
                    lat_txt, loss_txt,
                    esc(fmt_official_speed(e.get("speed"))),
                    esc(e.get("score", ""))))
+        # 排名表必须包在 .rank-wrap 横滚容器里：横滑只发生在容器内，
+        # 表格内容不许越出节点池卡片边界、更不许把整页拖横（用户
+        # 2026-12-09 截图批示）；卡片层另有 overflow:hidden 收口。
         rank_html = ('<div class="mut small" style="margin:4px 0">'
                      '点列标题可切换排序 · 点节点行可手动切换到该节点'
                      ' · 排序仅影响显示，不影响选节点</div>'
-                     '<table class="rank"><thead><tr>'
+                     '<div class="rank-wrap"><table class="rank"><thead><tr>'
                      '<th data-k="rank" class="sortable">排名<span class="arr"></span></th>'
                      '<th data-k="ip" class="sortable">IP<span class="arr"></span></th>'
                      '<th data-k="cc" class="sortable">国家<span class="arr"></span></th>'
@@ -869,7 +876,7 @@ style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新<
                      '<th data-k="loss" class="sortable">丢包率<span class="arr"></span></th>'
                      '<th data-k="speed" class="sortable">官方速度<span class="arr"></span></th>'
                      '<th data-k="score" class="sortable">官方分<span class="arr"></span></th>'
-                     '</tr></thead><tbody>%s</tbody></table>' % "".join(rows))
+                     '</tr></thead><tbody>%s</tbody></table></div>' % "".join(rows))
     pool_card = """
 <div class="card"><h2>节点池</h2>%s%s%s%s</div>""" % (
         refresh_row, overview_row, chips_html, rank_html)
@@ -1065,7 +1072,14 @@ setTimeout(function(){location.reload();},600);}
 else{document.getElementById('scam-err').textContent=x.j.error||'清除失败';}});});});}
 </script>
 """ % (esc(scam_status), scam_clear)
+    # 卡片顺序：出口国家第一（用户 2026-12-09 定），其余相对顺序不变。
     return """
+<div class="card"><h2>出口国家</h2>
+<div class="fld" style="margin:0"><select id="country-sel">%s</select></div>
+<div class="ferr" id="country-err"></div>
+<p class="sec" id="country-note" style="margin:8px 0 0">当前：%s。切换后网关断开当前出口、
+重新连接所选国家的住宅节点，期间经网关的流量短暂中断（不走直连）。</p></div>
+
 <div class="card"><h2>全量接线总开关</h2>
 <div class="rowline"><button class="switch" role="switch" id="sw-route"
 aria-checked="%s" aria-label="全部流量走住宅出口"><span class="sw-track"></span>
@@ -1073,12 +1087,6 @@ aria-checked="%s" aria-label="全部流量走住宅出口"><span class="sw-track
 <div class="ferr" id="route-err" style="margin-top:0"></div></div>
 <p class="sec" style="margin:8px 0 0">开：经 Xray / Hysteria2 进来的全部流量都走住宅出口；
 关：全部直连。开着而隧道断了，流量会失败、不会回落直连。</p></div>
-
-<div class="card"><h2>出口国家</h2>
-<div class="fld" style="margin:0"><select id="country-sel">%s</select></div>
-<div class="ferr" id="country-err"></div>
-<p class="sec" id="country-note" style="margin:8px 0 0">当前：%s。切换后网关断开当前出口、
-重新连接所选国家的住宅节点，期间经网关的流量短暂中断（不走直连）。</p></div>
 
 <div class="card"><h2>网关启停</h2>
 <div class="rowline"><button class="switch" role="switch" id="sw-enabled"
@@ -1117,7 +1125,8 @@ if(x.j.ok){clearErr('country-err');curCountry=target;watchTarget=target;watchUnt
 document.getElementById('country-note').textContent='切换中…守护进程约 5 秒内开始漂移。';
 toast('已提交国家切换');}
 else{sel.value=curCountry;
-document.getElementById('country-err').textContent=x.j.error||'切换失败';}});});});
+document.getElementById('country-err').textContent=x.j.error||'切换失败';}});},
+function(){sel.value=curCountry;});});
 window.onStatus=function(j){
 if(j.settings){
 var rb=document.getElementById('sw-route');
@@ -1126,6 +1135,7 @@ var eb=document.getElementById('sw-enabled');
 if(eb&&!eb.disabled){setSwitch('sw-enabled',!!j.settings.enabled);}
 var sel=document.getElementById('country-sel');
 if(sel&&!sel.disabled&&!watchUntil&&document.activeElement!==sel
+&&document.getElementById('m-box').style.display!=='block'
 &&typeof j.settings.country==='string'&&sel.value!==j.settings.country){
 for(var i=0;i<sel.options.length;i++){
 if(sel.options[i].value===j.settings.country){
@@ -1137,8 +1147,8 @@ watchUntil=0;note.textContent='已切换到 '+(j.exit_country_name||watchTarget)
 else if(Date.now()>watchUntil){watchUntil=0;
 note.textContent='切换超时，可去日志查看。';}};
 </script>""" % (
-        "true" if ra else "false", "已开" if ra else "已关",
         "".join(opts), esc(country_name(cur_country)),
+        "true" if ra else "false", "已开" if ra else "已关",
         "true" if en else "false", "已开" if en else "已关",
         esc(settings["port"]), scam_card, json.dumps(cur_country))
 
@@ -1373,7 +1383,7 @@ class Handler(BaseHTTPRequestHandler):
             settings = read_settings()
             bs, bc = self._badge_args()
             if path == "/":
-                body = overview_body(status, stale, settings, read_events())
+                body = overview_body(status, stale, settings)
                 self._send(200, page_shell("总览", "/", s["csrf"], body, bs, bc))
             elif path == "/nodes":
                 body = nodes_body(status, stale, settings)

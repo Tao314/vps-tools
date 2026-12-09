@@ -37,6 +37,9 @@
 #       score/speed 为 VPNGate 官方分/官方标称带宽（bps，非本地实测），
 #       latency_ms/loss_pct 为本地实测（ICMP ping 10 次平均，ICMP 不通
 #       回退 TCP 连 OpenVPN 端口计时），current 标记当前出口节点；
+#       当前节点已掉出候选池（隧道还活着）时强制补入一行标 current
+#       （不受每国/总量上限挤出），属性取连接时保存的节点元数据，
+#       没测过的值（延迟/丢包/清洁度）置 null、前端显「—」；
 #       ext_fraud/ext_clean 仅在配置了 Scamalytics Key 时出现（欺诈分
 #       0-100 与其清洁分 = 100 - fraud，查不到/失败为 null），未配置时
 #       条目不带这两个键（与未接 Scamalytics 前逐字节一致）,
@@ -396,7 +399,93 @@ def pool_by_country(nodes, types):
     return counts
 
 
-def pool_ranking(pool, types, current_ip=None, pref_country=""):
+def _current_entry(node, types):
+    """当前节点补入榜单用的条目（节点已掉出候选池、隧道还活着时）：
+    属性取连接时保存在隧道对象上的节点元数据（hostname/ip/国家/官方
+    score、speed）；实测延迟/丢包取该节点对象上最近一次探活值，
+    没有置 None；清洁度只在有类型信息时计算、没有置 None——没测过
+    的一律 None（前端显「—」），不冒充测得值。"""
+    ip = node.get("ip", "")
+    t = types.get(ip)
+    have_type = isinstance(t, dict) and bool(t)
+    clean = clean_score(t) if have_type else None
+    lat = node.get("latency_ms")
+    if not isinstance(lat, (int, float)) or isinstance(lat, bool):
+        lat = None
+    loss = node.get("loss_pct")
+    if not isinstance(loss, (int, float)) or isinstance(loss, bool):
+        loss = None
+    e = {
+        "rank": 0,
+        "hostname": node.get("hostname", ""),
+        "ip": ip,
+        "country_code": node.get("country_code", ""),
+        "isp": (t.get("isp") or t.get("org") or "") if have_type else "",
+        "score": node.get("score", 0),
+        "speed": node.get("speed", 0),
+        "clean": clean,
+        "tier": clean_tier(clean) if clean is not None else None,
+        "latency_ms": lat,
+        "loss_pct": loss,
+        "current": True,
+    }
+    if "ext_fraud" in node:
+        e["ext_fraud"] = node.get("ext_fraud")
+        e["ext_clean"] = node.get("ext_clean")
+    return e
+
+
+def _entry_order_key(e):
+    """榜单条目自身的排序键（与 candidate_order 同口径：实测延迟升序
+    -> 清洁分降序 -> 官方 Score 降序；缺失值沉底）。补入行组内定位用。"""
+    lat = e.get("latency_ms")
+    if not isinstance(lat, (int, float)) or isinstance(lat, bool):
+        lat = float("inf")
+    clean = e.get("clean")
+    if not isinstance(clean, int) or isinstance(clean, bool):
+        clean = -1
+    return (lat, -clean, -(e.get("score") or 0))
+
+
+def _insert_current_entry(out, entry, pref):
+    """把当前节点补入条目插进扁平榜单：位置在其国家分组内（分组顺序
+    与主构建一致：偏好国在前、其余国家码升序）；无实测延迟时置该组
+    首位，有值时按 _entry_order_key 在组内定位；整组不在榜时在分组
+    序应处的位置新建组。rank 由调用方插入后统一重排。"""
+    cc = entry.get("country_code") or "??"
+
+    def gkey(code):
+        return (code != pref, code)
+
+    start = end = None
+    for i, e in enumerate(out):
+        if (e.get("country_code") or "??") == cc:
+            if start is None:
+                start = i
+            end = i + 1
+    if start is None:
+        pos = len(out)
+        for i, e in enumerate(out):
+            if gkey(e.get("country_code") or "??") > gkey(cc):
+                pos = i
+                break
+        out.insert(pos, entry)
+        return out
+    if entry.get("latency_ms") is None:
+        out.insert(start, entry)
+        return out
+    key = _entry_order_key(entry)
+    pos = end
+    for i in range(start, end):
+        if _entry_order_key(out[i]) > key:
+            pos = i
+            break
+    out.insert(pos, entry)
+    return out
+
+
+def pool_ranking(pool, types, current_ip=None, pref_country="",
+                 current_node=None):
     """扁平榜单（全部国家一张表）：偏好国家在前、其余按国家码升序；
     国家内按 candidate_order（实测延迟升序，与偏好国家内的实际选路
     同一口径——偏好国家第一名即待选节点）。每国上限 RANK_PER_COUNTRY、
@@ -406,7 +495,11 @@ def pool_ranking(pool, types, current_ip=None, pref_country=""):
     非本地实测）；latency_ms/loss_pct 是本地实测。节点带 ext_fraud 键
     时（= 已接 Scamalytics）条目再加 ext_fraud/ext_clean 两键；未接时
     不加（关闭态零变化）。外部分只作过滤与展示，不进排序键。条目格式
-    改这里必须同步控制台（lib/vpngate_console.py 总览节点池卡）。"""
+    改这里必须同步控制台（lib/vpngate_console.py 总览节点池卡）。
+    current_node（隧道对象上的当前节点 dict）给出且其 IP 不在榜内时
+    ——节点已掉出候选池但隧道还活着——强制补入一行标 current（见
+    _current_entry / _insert_current_entry），补入发生在每国/总量
+    上限裁剪之后，不被上限挤出，rank 插入后统一重排。"""
     groups = {}
     for n in pool:
         groups.setdefault(n.get("country_code", "") or "??", []).append(n)
@@ -436,7 +529,14 @@ def pool_ranking(pool, types, current_ip=None, pref_country=""):
                 e["current"] = True
             out.append(e)
             if len(out) >= RANK_TOTAL:
-                return out
+                break
+        if len(out) >= RANK_TOTAL:
+            break
+    if current_ip and current_node and current_node.get("ip") == current_ip \
+            and not any(e.get("ip") == current_ip for e in out):
+        _insert_current_entry(out, _current_entry(current_node, types), pref)
+        for i, e in enumerate(out):
+            e["rank"] = i + 1
     return out
 
 
@@ -1274,6 +1374,15 @@ class Gateway:
 
     def publish_status(self):
         node = self.tunnel.node
+        types = self.types
+        if node and node.get("ip") and node.get("ip") not in types:
+            # 当前节点已掉出候选池时本轮 types 没有它：用类型缓存里
+            # 上次查到的信息兜底，仅供榜单补入行算清洁度/运营商。
+            ent = self.type_cache.get(node.get("ip")) or {}
+            info = ent.get("info")
+            if isinstance(info, dict) and info:
+                types = dict(types)
+                types[node["ip"]] = info
         write_status({
             "updated_at": int(time.time()),
             "state": self.state,
@@ -1292,8 +1401,8 @@ class Gateway:
             "pool_next_refresh_at": (int(self.last_refresh + REFRESH_INTERVAL)
                                      if self.last_refresh else 0),
             "pool_ranking": pool_ranking(
-                self.pool, self.types, node.get("ip") if node else None,
-                self.settings["country"]),
+                self.pool, types, node.get("ip") if node else None,
+                self.settings["country"], node),
             "last_switch_at": int(self.last_switch),
         })
 
