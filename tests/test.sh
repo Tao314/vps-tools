@@ -2028,7 +2028,10 @@ check "控制台通用化：限速按 X-Forwarded-For 首个 IP 记账" "grep -q
 check "控制台通用化：Cookie 不绑 Domain" "! grep -q 'Domain=' lib/vpngate_console.py"
 check "控制台有候选池手动刷新入口与信号文件" "grep -q '/api/pool-refresh' lib/vpngate_console.py && grep -q 'refresh.request' lib/vpngate_console.py && grep -q 'pool-refresh-btn' lib/vpngate_console.py"
 check "控制台排名表带清洁度列与刷新时间行" "grep -q '清洁度' lib/vpngate_console.py && grep -q '更新于' lib/vpngate_console.py && grep -q 'pool_refreshed_at' lib/vpngate_console.py"
-check "控制台排名表新列与多选国家过滤器（静态）" "grep -q '实测延迟' lib/vpngate_console.py && grep -q '官方速度' lib/vpngate_console.py && grep -q 'ccf-box' lib/vpngate_console.py && grep -q 'data-cc' lib/vpngate_console.py && grep -q 'pool-cc-filter' lib/vpngate_console.py && grep -q 'fmt_official_speed' lib/vpngate_console.py"
+check "控制台排名表新列与国家 Chip 过滤器（静态）" "grep -q '实测延迟' lib/vpngate_console.py && grep -q '官方速度' lib/vpngate_console.py && grep -q 'cchip' lib/vpngate_console.py && grep -q 'data-cc' lib/vpngate_console.py && grep -q 'pool-cc-filter' lib/vpngate_console.py && grep -q 'fmt_official_speed' lib/vpngate_console.py"
+check "控制台旧分布列表与旧过滤下拉已删净（静态）" "! grep -q 'ccf-box' lib/vpngate_console.py && ! grep -q 'id=\"ccf-btn\"' lib/vpngate_console.py && ! grep -q 'ms-panel' lib/vpngate_console.py && ! grep -q '全部国家' lib/vpngate_console.py"
+check "国家 Chip 选中态走设计系统且当前标记独立（静态）" "grep -q '.cchip.on{background:var(--primary)' lib/vpngate_console.py && grep -q 'cchip-cur' lib/vpngate_console.py"
+check "国家 Chip 折叠展开与清除筛选（静态）" "grep -q '展开全部（+' lib/vpngate_console.py && grep -q 'pool-cc-expand' lib/vpngate_console.py && grep -q 'id=\"cc-clear\"' lib/vpngate_console.py && grep -q '清除筛选' lib/vpngate_console.py && grep -q 'CHIP_LIMIT = 12' lib/vpngate_console.py"
 check "vpngate.sh 有控制台管理与启停写入口" "grep -q '^vpngate_console_install()' lib/vpngate.sh && grep -q '^vpngate_console_uninstall()' lib/vpngate.sh && grep -q '^vpngate_set_enabled()' lib/vpngate.sh && grep -q 'vpngate-console' lib/vpngate.sh"
 check "route_all 写配置应用事件（events.log）" "grep -q 'events.log' lib/vpngate.sh && grep -q 'events.log' lib/vpngate_console.py"
 check "菜单有控制台安装/卸载项" "grep -q '安装网页控制台' lib/vpngate.sh && grep -q '卸载网页控制台' lib/vpngate.sh"
@@ -2049,6 +2052,51 @@ check "控制台手动切换接口与信号（switch-node + switch.request）" "
 check "守护进程手动切换与驻留（handle_switch_request + manual_ip）" "grep -q 'def handle_switch_request' lib/vpngate.py && grep -q 'SWITCH_REQUEST_PATH' lib/vpngate.py && grep -q 'manual_ip' lib/vpngate.py && grep -q '手动指定节点' lib/vpngate.py && grep -q '已回落自动选择' lib/vpngate.py"
 check "节点页排名表可排序（表头 data-k/箭头/排序状态保存/缺失沉底）" "grep -q 'class=\"sortable\"' lib/vpngate_console.py && grep -q 'data-s-lat' lib/vpngate_console.py && grep -q 'pool-sort' lib/vpngate_console.py && grep -q 'function applySort' lib/vpngate_console.py && grep -q '排序仅影响显示' lib/vpngate_console.py"
 check "节点页点行切换（确认弹窗 + switch-node 调用 + 收敛轮询）" "grep -q '切换到这个节点' lib/vpngate_console.py && grep -q 'switchWatch' lib/vpngate_console.py && grep -q '已切换到' lib/vpngate_console.py"
+( python3 - <<'PYEOF'
+import importlib.util, os
+os.environ["VPNGATE_DIR"] = "/tmp/vps-tools-countryname"
+spec = importlib.util.spec_from_file_location("vpngate_console", "lib/vpngate_console.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+if m.country_name("MX") == "墨西哥": print("CN_MX_OK")
+if m.country_name("KZ") == "哈萨克斯坦": print("CN_KZ_OK")
+if m.country_name("NG") == "尼日利亚": print("CN_NG_OK")
+if m.country_name("PL") == "波兰": print("CN_PL_OK")
+if m.country_name("ZZ") == "ZZ": print("CN_FALLBACK_OK")
+if len(m.COUNTRY_NAMES) >= 250: print("CN_FULL_OK")
+PYEOF
+) >/tmp/vps-tools-countryname.out 2>&1
+check "国家名映射：MX 显示墨西哥（不再 MX MX）" "grep -q CN_MX_OK /tmp/vps-tools-countryname.out"
+check "国家名映射：冷门代码 KZ/NG/PL 都有中文名" "grep -q CN_KZ_OK /tmp/vps-tools-countryname.out && grep -q CN_NG_OK /tmp/vps-tools-countryname.out && grep -q CN_PL_OK /tmp/vps-tools-countryname.out"
+check "国家名映射：未知代码回落显示代码本身" "grep -q CN_FALLBACK_OK /tmp/vps-tools-countryname.out"
+check "国家名映射：全量收录（ISO alpha-2 249 + 不限与 UK 别名）" "grep -q CN_FULL_OK /tmp/vps-tools-countryname.out"
+check "国家名全站统一走 country_name（总览出口卡/切换提示不再直用英文 country 字段）" "! grep -q 'exit_.get(\"country\", \"\")' lib/vpngate_console.py && ! grep -q 'j.exit.country||' lib/vpngate_console.py && grep -q 'exit_country_name||watchTarget' lib/vpngate_console.py && grep -q 'country_name(exit_.get(\"country_code\"))' lib/vpngate_console.py"
+( python3 - <<'PYEOF'
+import importlib.util, os
+os.environ["VPNGATE_DIR"] = "/tmp/vps-tools-chips"
+spec = importlib.util.spec_from_file_location("vpngate_console", "lib/vpngate_console.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+base = {'state': 'up', 'country_pref': 'JP', 'pool_total': 90,
+        'pool_refreshed_at': 1700000000, 'pool_next_refresh_at': 1700000900,
+        'pool_ranking': []}
+st = dict(base, exit={'ip': '203.0.113.9', 'country_code': 'KR', 'isp': 'X', 'residential': True},
+          pool_residential_by_country={'JP': 8, 'KR': 9})
+h = m.nodes_body(st, False, {'country': 'JP'})
+if '韩国 · 9' in h and '日本 · 8' in h: print("CHIP_TEXT_OK")
+if h.index('data-cc="KR"') < h.index('data-cc="JP"'): print("CHIP_ORDER_OK")
+if 'data-cc="KR">韩国 · 9 <span class="cchip-cur">当前</span>' in h: print("CHIP_CURRENT_OK")
+if 'id="cc-more"' not in h and '<b>17</b> 个 · <b>2</b> 个国家' in h: print("CHIP_SMALL_OK")
+codes = ['JP', 'KR', 'US', 'TH', 'VN', 'MX', 'DE', 'FR', 'GB', 'AU', 'CA', 'SG', 'IN', 'BR', 'RU']
+pool = {cc: 30 - i for i, cc in enumerate(codes)}
+h2 = m.nodes_body(dict(base, exit={'country_code': 'JP'}, pool_residential_by_country=pool), False, {'country': 'JP'})
+if h2.count('class="cchip"') == 15 and '展开全部（+3）' in h2: print("CHIP_FOLD_OK")
+h3 = m.nodes_body(dict(base, exit=None, pool_residential_by_country={'JP': 8, 'KR': 9}), False, {'country': 'JP'})
+if 'data-cc="JP">日本 · 8 <span class="cchip-cur">当前</span>' in h3: print("CHIP_FALLBACK_OK")
+PYEOF
+) >/tmp/vps-tools-chips.out 2>&1
+check "国家 Chip：中文名+数量且按数量降序（渲染）" "grep -q CHIP_TEXT_OK /tmp/vps-tools-chips.out && grep -q CHIP_ORDER_OK /tmp/vps-tools-chips.out"
+check "国家 Chip：当前标记在出口国、无出口回落偏好国（渲染）" "grep -q CHIP_CURRENT_OK /tmp/vps-tools-chips.out && grep -q CHIP_FALLBACK_OK /tmp/vps-tools-chips.out"
+check "国家 Chip：不超过 12 个不折叠、概览行带总数与国家数（渲染）" "grep -q CHIP_SMALL_OK /tmp/vps-tools-chips.out"
+check "国家 Chip：超过 12 个折叠并带展开全部（+N）（渲染）" "grep -q CHIP_FOLD_OK /tmp/vps-tools-chips.out"
 ( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-console-sh
   rm -rf /tmp/vps-tools-console-sh
   source lib/core.sh; source lib/vpngate.sh
@@ -2142,8 +2190,13 @@ if phase == "stub":
     assert "高风险" in body and 'class="cur"' in body; print("S_RANK_CURRENT")
     assert "实测延迟" in body and "官方速度" in body and "官方分" in body; print("S_RANK_COLS")
     assert "12 ms" in body and "96 Mbps" in body and "120 Mbps" in body and "10%" in body and "丢包率" in body; print("S_RANK_MEASURED")
-    assert 'id="ccf-btn"' in body and "ccf-box" in body and 'value="JP"' in body and 'value="KR"' in body; print("S_FILTER_UI")
-    assert 'data-cc="JP"' in body and 'data-cc="KR"' in body and "pool-cc-filter" in body and "ccfApply" in body; print("S_FILTER_ROWS")
+    assert 'class="cchip' in body and 'data-cc="KR"' in body and 'data-cc="JP"' in body; print("S_CHIP_UI")
+    assert "韩国 · 5" in body and "日本 · 3" in body; print("S_CHIP_COUNTS")
+    assert body.index('data-cc="KR"') < body.index('data-cc="JP"'); print("S_CHIP_ORDER")
+    assert 'data-cc="JP">日本 · 3 <span class="cchip-cur">当前</span>' in body; print("S_CHIP_CURRENT")
+    assert "pool-cc-filter" in body and "ccApply" in body and 'id="cc-clear"' in body; print("S_CHIP_FILTER_JS")
+    assert 'id="ccf-btn"' not in body and "ccf-box" not in body and "ms-panel" not in body; print("S_CHIP_NO_OLD")
+    assert "<b>8</b> 个 · <b>2</b> 个国家" in body; print("S_CHIP_OVERVIEW")
     assert "权威分" in body and "Scamalytics" in body and ">95<" in body; print("S_RANK_EXT")
     assert 'class="sortable"' in body and 'data-s-lat' in body and 'data-k="loss"' in body; print("S_SORT_UI")
     assert '排序仅影响显示' in body and 'data-ip="198.51.100.21"' in body; print("S_SORT_NOTE")
@@ -2332,7 +2385,7 @@ json.dump(st, open('data/status.json', 'w'))"
   python3 /tmp/vpngate-console-driver.py stub http://127.0.0.1:18793
   kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
 ) >/tmp/vps-tools-console-a.out 2>&1
-for m in S_UNAUTH_PAGE S_UNAUTH_API S_LOGIN_WRONG S_MUST_REDIRECT S_MUST_BLOCK_PAGE S_MUST_BLOCK_API S_CHANGE_SHORT S_CHANGE_MISMATCH S_CHANGE_OK S_OVERVIEW S_STATE_BADGE_INLINE S_OVERVIEW_NO_POOL S_TABS_ORDER S_CSRF_PRESENT S_CSRF_REJECT S_ROUTE_ON S_ROUTE_OFF S_COUNTRY S_ENABLED S_POOL_TIMES S_ERR_POOL_SLOT S_RANK_TABLE S_RANK_CURRENT S_RANK_COLS S_RANK_MEASURED S_FILTER_UI S_FILTER_ROWS S_RANK_EXT S_SORT_UI S_SORT_NOTE S_REFRESH_POST S_SWITCH_OK S_SWITCH_REJECT S_CONTROL_PORT S_ERR_ROUTE_IN_ROW S_ERR_ENABLED_IN_ROW S_ERR_COUNTRY_SLOT S_ERR_AUTOCLEAR S_ERR_CLEAR_ON_OK S_LOGS_ALL S_LOGS_ERROR S_LOGS_SWITCH S_LOGS_APPLY S_LOGOUT S_OLD_PW_DEAD S_NEW_PW_OK DRIVER_STUB_DONE; do
+for m in S_UNAUTH_PAGE S_UNAUTH_API S_LOGIN_WRONG S_MUST_REDIRECT S_MUST_BLOCK_PAGE S_MUST_BLOCK_API S_CHANGE_SHORT S_CHANGE_MISMATCH S_CHANGE_OK S_OVERVIEW S_STATE_BADGE_INLINE S_OVERVIEW_NO_POOL S_TABS_ORDER S_CSRF_PRESENT S_CSRF_REJECT S_ROUTE_ON S_ROUTE_OFF S_COUNTRY S_ENABLED S_POOL_TIMES S_ERR_POOL_SLOT S_RANK_TABLE S_RANK_CURRENT S_RANK_COLS S_RANK_MEASURED S_CHIP_UI S_CHIP_COUNTS S_CHIP_ORDER S_CHIP_CURRENT S_CHIP_FILTER_JS S_CHIP_NO_OLD S_CHIP_OVERVIEW S_RANK_EXT S_SORT_UI S_SORT_NOTE S_REFRESH_POST S_SWITCH_OK S_SWITCH_REJECT S_CONTROL_PORT S_ERR_ROUTE_IN_ROW S_ERR_ENABLED_IN_ROW S_ERR_COUNTRY_SLOT S_ERR_AUTOCLEAR S_ERR_CLEAR_ON_OK S_LOGS_ALL S_LOGS_ERROR S_LOGS_SWITCH S_LOGS_APPLY S_LOGOUT S_OLD_PW_DEAD S_NEW_PW_OK DRIVER_STUB_DONE; do
   check "控制台桩验 $m" "grep -q '^$m\$' /tmp/vps-tools-console-a.out"
 done
 check "控制台点刷新确实写出 refresh.request 信号文件" "test -f /tmp/vps-tools-console-a/data/refresh.request"

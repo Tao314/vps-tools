@@ -77,14 +77,79 @@ LOGIN_FAIL_LIMIT = 5              # 同 IP 连续失败 5 次
 LOGIN_LOCK_SECONDS = 600          # 锁定 10 分钟
 STATUS_STALE_SECONDS = 60         # status.json 超过 60 秒未更新 = 守护进程无响应
 LOG_PAGE_LIMIT = 200              # 日志页一次拉最近 200 条（已定）
+CHIP_LIMIT = 12                   # 节点页国家 Chip 默认最多显示个数，超出折叠
 
+# 国家/地区中文名对照：ISO 3166-1 alpha-2 全量（249 个代码，通行中文译名）。
+# 全站凡显示国家名的地方一律走 country_name()，不许再直用代码或守护进程
+# 给的英文名；表里没有的代码才回落显示代码本身。"" = 不限（控制台口径）；
+# UK 是 ip-api 等数据源偶用的英国非标代码，留作别名。
 COUNTRY_NAMES = {
-    "": "不限", "JP": "日本", "KR": "韩国", "US": "美国", "CN": "中国",
-    "HK": "香港", "TW": "台湾", "SG": "新加坡", "GB": "英国", "UK": "英国",
-    "DE": "德国", "FR": "法国", "CA": "加拿大", "AU": "澳大利亚",
-    "RU": "俄罗斯", "IN": "印度", "TH": "泰国", "VN": "越南", "MY": "马来西亚",
-    "ID": "印度尼西亚", "PH": "菲律宾", "NL": "荷兰", "IT": "意大利",
-    "ES": "西班牙", "BR": "巴西", "TR": "土耳其", "PL": "波兰", "UA": "乌克兰",
+    "": "不限", "UK": "英国",
+    "AD": "安道尔", "AE": "阿联酋", "AF": "阿富汗", "AG": "安提瓜和巴布达",
+    "AI": "安圭拉", "AL": "阿尔巴尼亚", "AM": "亚美尼亚", "AO": "安哥拉",
+    "AQ": "南极洲", "AR": "阿根廷", "AS": "美属萨摩亚", "AT": "奥地利",
+    "AU": "澳大利亚", "AW": "阿鲁巴", "AX": "奥兰群岛", "AZ": "阿塞拜疆",
+    "BA": "波黑", "BB": "巴巴多斯", "BD": "孟加拉国", "BE": "比利时",
+    "BF": "布基纳法索", "BG": "保加利亚", "BH": "巴林", "BI": "布隆迪",
+    "BJ": "贝宁", "BL": "圣巴泰勒米", "BM": "百慕大", "BN": "文莱",
+    "BO": "玻利维亚", "BQ": "博奈尔", "BR": "巴西", "BS": "巴哈马",
+    "BT": "不丹", "BV": "布韦岛", "BW": "博茨瓦纳", "BY": "白俄罗斯",
+    "BZ": "伯利兹", "CA": "加拿大", "CC": "科科斯（基林）群岛",
+    "CD": "刚果（金）", "CF": "中非", "CG": "刚果（布）", "CH": "瑞士",
+    "CI": "科特迪瓦", "CK": "库克群岛", "CL": "智利", "CM": "喀麦隆",
+    "CN": "中国", "CO": "哥伦比亚", "CR": "哥斯达黎加", "CU": "古巴",
+    "CV": "佛得角", "CW": "库拉索", "CX": "圣诞岛", "CY": "塞浦路斯",
+    "CZ": "捷克", "DE": "德国", "DJ": "吉布提", "DK": "丹麦",
+    "DM": "多米尼克", "DO": "多米尼加", "DZ": "阿尔及利亚", "EC": "厄瓜多尔",
+    "EE": "爱沙尼亚", "EG": "埃及", "EH": "西撒哈拉", "ER": "厄立特里亚",
+    "ES": "西班牙", "ET": "埃塞俄比亚", "FI": "芬兰", "FJ": "斐济",
+    "FK": "福克兰群岛", "FM": "密克罗尼西亚", "FO": "法罗群岛", "FR": "法国",
+    "GA": "加蓬", "GB": "英国", "GD": "格林纳达", "GE": "格鲁吉亚",
+    "GF": "法属圭亚那", "GG": "根西", "GH": "加纳", "GI": "直布罗陀",
+    "GL": "格陵兰", "GM": "冈比亚", "GN": "几内亚", "GP": "瓜德罗普",
+    "GQ": "赤道几内亚", "GR": "希腊", "GS": "南乔治亚和南桑威奇群岛",
+    "GT": "危地马拉", "GU": "关岛", "GW": "几内亚比绍", "GY": "圭亚那",
+    "HK": "香港", "HM": "赫德岛和麦克唐纳群岛", "HN": "洪都拉斯",
+    "HR": "克罗地亚", "HT": "海地", "HU": "匈牙利", "ID": "印度尼西亚",
+    "IE": "爱尔兰", "IL": "以色列", "IM": "马恩岛", "IN": "印度",
+    "IO": "英属印度洋领地", "IQ": "伊拉克", "IR": "伊朗", "IS": "冰岛",
+    "IT": "意大利", "JE": "泽西", "JM": "牙买加", "JO": "约旦",
+    "JP": "日本", "KE": "肯尼亚", "KG": "吉尔吉斯斯坦", "KH": "柬埔寨",
+    "KI": "基里巴斯", "KM": "科摩罗", "KN": "圣基茨和尼维斯", "KP": "朝鲜",
+    "KR": "韩国", "KW": "科威特", "KY": "开曼群岛", "KZ": "哈萨克斯坦",
+    "LA": "老挝", "LB": "黎巴嫩", "LC": "圣卢西亚", "LI": "列支敦士登",
+    "LK": "斯里兰卡", "LR": "利比里亚", "LS": "莱索托", "LT": "立陶宛",
+    "LU": "卢森堡", "LV": "拉脱维亚", "LY": "利比亚", "MA": "摩洛哥",
+    "MC": "摩纳哥", "MD": "摩尔多瓦", "ME": "黑山", "MF": "法属圣马丁",
+    "MG": "马达加斯加", "MH": "马绍尔群岛", "MK": "北马其顿", "ML": "马里",
+    "MM": "缅甸", "MN": "蒙古", "MO": "澳门", "MP": "北马里亚纳群岛",
+    "MQ": "马提尼克", "MR": "毛里塔尼亚", "MS": "蒙特塞拉特", "MT": "马耳他",
+    "MU": "毛里求斯", "MV": "马尔代夫", "MW": "马拉维", "MX": "墨西哥",
+    "MY": "马来西亚", "MZ": "莫桑比克", "NA": "纳米比亚", "NC": "新喀里多尼亚",
+    "NE": "尼日尔", "NF": "诺福克岛", "NG": "尼日利亚", "NI": "尼加拉瓜",
+    "NL": "荷兰", "NO": "挪威", "NP": "尼泊尔", "NR": "瑙鲁",
+    "NU": "纽埃", "NZ": "新西兰", "OM": "阿曼", "PA": "巴拿马",
+    "PE": "秘鲁", "PF": "法属波利尼西亚", "PG": "巴布亚新几内亚",
+    "PH": "菲律宾", "PK": "巴基斯坦", "PL": "波兰", "PM": "圣皮埃尔和密克隆",
+    "PN": "皮特凯恩群岛", "PR": "波多黎各", "PS": "巴勒斯坦", "PT": "葡萄牙",
+    "PW": "帕劳", "PY": "巴拉圭", "QA": "卡塔尔", "RE": "留尼汪",
+    "RO": "罗马尼亚", "RS": "塞尔维亚", "RU": "俄罗斯", "RW": "卢旺达",
+    "SA": "沙特阿拉伯", "SB": "所罗门群岛", "SC": "塞舌尔", "SD": "苏丹",
+    "SE": "瑞典", "SG": "新加坡", "SH": "圣赫勒拿", "SI": "斯洛文尼亚",
+    "SJ": "斯瓦尔巴和扬马延", "SK": "斯洛伐克", "SL": "塞拉利昂",
+    "SM": "圣马力诺", "SN": "塞内加尔", "SO": "索马里", "SR": "苏里南",
+    "SS": "南苏丹", "ST": "圣多美和普林西比", "SV": "萨尔瓦多",
+    "SX": "荷属圣马丁", "SY": "叙利亚", "SZ": "斯威士兰",
+    "TC": "特克斯和凯科斯群岛", "TD": "乍得", "TF": "法属南部领地",
+    "TG": "多哥", "TH": "泰国", "TJ": "塔吉克斯坦", "TK": "托克劳",
+    "TL": "东帝汶", "TM": "土库曼斯坦", "TN": "突尼斯", "TO": "汤加",
+    "TR": "土耳其", "TT": "特立尼达和多巴哥", "TV": "图瓦卢", "TW": "台湾",
+    "TZ": "坦桑尼亚", "UA": "乌克兰", "UG": "乌干达", "UM": "美国本土外小岛屿",
+    "US": "美国", "UY": "乌拉圭", "UZ": "乌兹别克斯坦", "VA": "梵蒂冈",
+    "VC": "圣文森特和格林纳丁斯", "VE": "委内瑞拉", "VG": "英属维尔京群岛",
+    "VI": "美属维尔京群岛", "VN": "越南", "VU": "瓦努阿图", "WF": "瓦利斯和富图纳",
+    "WS": "萨摩亚", "YE": "也门", "YT": "马约特", "ZA": "南非",
+    "ZM": "赞比亚", "ZW": "津巴布韦",
 }
 
 
@@ -462,13 +527,15 @@ table.rank th.sortable{cursor:pointer;white-space:nowrap}
 table.rank th .arr{color:var(--primary);font-size:10px;margin-left:2px}
 table.rank tbody tr[data-ip]{cursor:pointer}
 table.rank tr.switching td{opacity:.5}
-.ms-wrap{position:relative;display:inline-block;margin-bottom:8px}
-.ms-panel{position:absolute;left:0;top:42px;background:var(--bg-card);border:1px solid var(--border);
-border-radius:12px;padding:8px;z-index:20;min-width:230px;box-shadow:0 8px 24px rgba(0,0,0,.12)}
-.ms-opt{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;cursor:pointer;font-size:13px}
-.ms-opt:hover{background:var(--bg-secondary)}
-.ms-opt input{width:16px;height:16px;flex:none}
-.ms-foot{border-top:1px solid var(--border);margin-top:6px;padding-top:6px;text-align:right}
+.chip-row{display:flex;flex-wrap:wrap;gap:6px;padding:8px 0}
+.cchip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--border);cursor:pointer;
+border-radius:999px;font-size:13px;font-weight:500;height:32px;padding:0 12px;
+background:var(--bg-secondary);color:var(--text-primary)}
+.cchip.on{background:var(--primary);border-color:var(--primary);color:#fff}
+.cchip-cur{font-size:11px;line-height:1.4;background:var(--success-bg);color:var(--success);
+border-radius:4px;padding:1px 4px}
+.cchip.on .cchip-cur{background:rgba(255,255,255,.28);color:#fff}
+.cchip-act{background:transparent;color:var(--text-secondary)}
 ul.ev{list-style:none;margin:0;padding:0}
 ul.ev li{padding:8px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:baseline}
 ul.ev li:last-child{border-bottom:0}
@@ -662,7 +729,7 @@ def overview_body(status, stale, settings, events):
 <div class="rowline"><span class="sec">国家</span><span>%s（%s）</span></div>
 <div class="rowline"><span class="sec">运营商</span><span>%s</span></div>
 <div class="rowline"><span class="sec">属性</span><span>%s</span></div></div>""" % (
-            esc(exit_.get("ip", "—")), esc(exit_.get("country", "")),
+            esc(exit_.get("ip", "—")), esc(country_name(exit_.get("country_code"))),
             esc(exit_.get("country_code", "")), esc(exit_.get("isp", "—")), res)
     else:
         exit_card = ('<div class="card"><h2>当前出口</h2>'
@@ -688,8 +755,8 @@ if(ip&&j.exit){ip.textContent=j.exit.ip;}};
 
 
 def nodes_body(status, stale, settings):
-    # 节点页（/nodes）：原总览的「节点池」卡整体搬来——池计数、各国分布、
-    # 排名表、国家多选过滤、更新时间与立即刷新，功能与轮询行为不变；
+    # 节点页（/nodes）：节点池卡 = 刷新行（更新于/下次 + 立即刷新）→ 概览
+    # 行（住宅总数 · 国家数）→ 国家 Chip 流（分布与过滤合一）→ 排名表；
     # 总览只留概览信息，同一信息只出现一次（用户 2026-12-09 IA 定案）。
     parts = []
     if stale:
@@ -698,13 +765,34 @@ def nodes_body(status, stale, settings):
             '排查提示：systemd 服务名 vpngate-gw。</div>')
     pool = (status or {}).get("pool_residential_by_country") or {}
     pref = (status or {}).get("country_pref", settings["country"])
-    pool_rows = []
-    for cc, n in sorted(pool.items(), key=lambda kv: -kv[1]):
-        mark = ' <span class="badge info">当前</span>' if cc == pref else ""
-        pool_rows.append(
-            '<div class="rowline"><span class="mono">%s</span><span>%s</span>'
-            '<span style="margin-left:auto" class="badge">%s 个</span>%s</div>'
+    # 国家 Chip 流（分布与过滤合一，用户 2026-12-09 方案一拍板）：Chip 按
+    # 各国住宅数降序（同数按代码），当前出口国家（无出口时回落偏好国家）
+    # 带独立「当前」小标记；点击 Chip 即多选过滤排名表，语义同旧下拉过滤
+    # （不选=全部、sessionStorage 保留、国家消失自动剔除），旧分布大列表
+    # 与旧过滤下拉一并删除，同一信息只剩 Chip 一处表示。
+    cur_cc = ((status or {}).get("exit") or {}).get("country_code") or pref
+    chip_list = sorted(pool.items(), key=lambda kv: (-kv[1], kv[0]))
+    chips = []
+    for cc, n in chip_list:
+        mark = (' <span class="cchip-cur">当前</span>' if cc == cur_cc else "")
+        chips.append(
+            '<button type="button" class="cchip" data-cc="%s">%s · %s%s</button>'
             % (esc(cc), esc(country_name(cc)), esc(n), mark))
+    if len(chip_list) > CHIP_LIMIT:
+        chips.append(
+            '<button type="button" class="cchip cchip-act" id="cc-more">'
+            '展开全部（+%d）</button>' % (len(chip_list) - CHIP_LIMIT))
+    if chips:
+        chips.append(
+            '<button type="button" class="cchip cchip-act" id="cc-clear" '
+            'style="display:none">清除筛选</button>')
+    chips_html = ('<div class="chip-row" id="cc-chips">%s</div>'
+                  % "".join(chips)) if chips else ""
+    overview_row = """
+<div class="rowline"><span class="sec">住宅节点总数（池 %s）</span>
+<span style="margin-left:auto"><b>%s</b> 个 · <b>%s</b> 个国家</span></div>""" % (
+        esc((status or {}).get("pool_total", "—")),
+        esc(sum(pool.values()) if pool else 0), esc(len(pool)))
     refreshed = (status or {}).get("pool_refreshed_at")
     next_ref = (status or {}).get("pool_next_refresh_at")
     ref_seed = (int(refreshed)
@@ -722,26 +810,7 @@ style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新<
     ranking = (status or {}).get("pool_ranking")
     rank_html = ""
     if isinstance(ranking, list) and ranking:
-        # 国家多选过滤器：选项与计数都从榜单条目统计（与可见行严格一致），
-        # 纯前端过滤不发请求；不勾/全勾 = 全部，勾选状态存 sessionStorage，
-        # 刷新后保留（已消失的国家自动剔除）。
-        counts = {}
-        for e in ranking:
-            cc = e.get("country_code") or "??"
-            counts[cc] = counts.get(cc, 0) + 1
-        pref_cc = (status or {}).get("country_pref") or ""
-        opts = "".join(
-            '<label class="ms-opt"><input type="checkbox" class="ccf-box" '
-            'value="%s"><span class="mono">%s</span><span>%s</span>'
-            '<span class="mut" style="margin-left:auto">%s 个</span></label>'
-            % (esc(cc), esc(cc), esc(country_name(cc)), counts[cc])
-            for cc in sorted(counts, key=lambda c: (c != pref_cc, c)))
-        filter_html = """
-<div class="ms-wrap"><button class="btn lv2" id="ccf-btn" type="button"
-style="height:36px;padding:0 14px;font-size:13px">全部国家</button>
-<div class="ms-panel" id="ccf-panel" style="display:none">%s
-<div class="ms-foot"><button class="btn lv3" id="ccf-clear" type="button">清空（看全部）</button></div>
-</div></div>""" % opts
+        # 国家过滤由上方 Chip 流承担（分布与过滤合一），此处只出表。
         rows = []
         for e in ranking:
             cur = bool(e.get("current"))
@@ -786,8 +855,7 @@ style="height:36px;padding:0 14px;font-size:13px">全部国家</button>
                    lat_txt, loss_txt,
                    esc(fmt_official_speed(e.get("speed"))),
                    esc(e.get("score", ""))))
-        rank_html = (filter_html +
-                     '<div class="mut small" style="margin:4px 0">'
+        rank_html = ('<div class="mut small" style="margin:4px 0">'
                      '点列标题可切换排序 · 点节点行可手动切换到该节点'
                      ' · 排序仅影响显示，不影响选节点</div>'
                      '<table class="rank"><thead><tr>'
@@ -803,12 +871,8 @@ style="height:36px;padding:0 14px;font-size:13px">全部国家</button>
                      '<th data-k="score" class="sortable">官方分<span class="arr"></span></th>'
                      '</tr></thead><tbody>%s</tbody></table>' % "".join(rows))
     pool_card = """
-<div class="card"><h2>节点池</h2>
-<div class="rowline"><span class="sec">住宅节点总数（池 %s）</span>
-<span style="margin-left:auto" class="badge">%s 个</span></div>%s%s%s</div>""" % (
-        esc((status or {}).get("pool_total", "—")),
-        esc(sum(pool.values()) if pool else 0), "".join(pool_rows),
-        refresh_row, rank_html)
+<div class="card"><h2>节点池</h2>%s%s%s%s</div>""" % (
+        refresh_row, overview_row, chips_html, rank_html)
     parts.append(pool_card)
     parts.append("""<script>
 window.onStatus=function(j){
@@ -841,34 +905,40 @@ clearInterval(poolWatch);poolWatch=null;poolRefreshedAt=j.pool_refreshed_at;
 try{sessionStorage.setItem('pool-refresh-done',
 String(j.pool_total==null?'':j.pool_total));}catch(e){}
 setTimeout(function(){location.reload();},600);}}).catch(function(){});},2000);});});
-var ccfBtn=document.getElementById('ccf-btn');
-if(ccfBtn){
-var ccfPanel=document.getElementById('ccf-panel'), ccfSel=[];
-try{ccfSel=JSON.parse(sessionStorage.getItem('pool-cc-filter')||'[]');
-if(!Array.isArray(ccfSel)){ccfSel=[];}}catch(e){ccfSel=[];}
-function ccfBoxes(){return [].slice.call(document.querySelectorAll('.ccf-box'));}
-function ccfShow(sel,total,cc){return sel.length===0||sel.length>=total||sel.indexOf(cc)>=0;}
-function ccfApply(){
-var avail=ccfBoxes().map(function(b){return b.value;});
-ccfSel=ccfSel.filter(function(cc){return avail.indexOf(cc)>=0;});
-var active=ccfSel.length>0&&ccfSel.length<avail.length;
-ccfBoxes().forEach(function(b){b.checked=ccfSel.indexOf(b.value)>=0;});
+var CC_LIMIT=12;
+var ccChips=[].slice.call(document.querySelectorAll('.cchip[data-cc]'));
+if(ccChips.length){
+var ccSel=[];
+try{ccSel=JSON.parse(sessionStorage.getItem('pool-cc-filter')||'[]');
+if(!Array.isArray(ccSel)){ccSel=[];}}catch(e){ccSel=[];}
+var ccMore=document.getElementById('cc-more'),
+ccClear=document.getElementById('cc-clear'), ccOpen=false;
+try{ccOpen=sessionStorage.getItem('pool-cc-expand')==='1';}catch(e){}
+var ccAvail=ccChips.map(function(b){return b.getAttribute('data-cc');});
+ccSel=ccSel.filter(function(cc){return ccAvail.indexOf(cc)>=0;});
+if(!ccOpen){ccSel.forEach(function(cc){
+if(ccAvail.indexOf(cc)>=CC_LIMIT){ccOpen=true;}});}
+function ccShow(sel,total,cc){return sel.length===0||sel.length>=total||sel.indexOf(cc)>=0;}
+function ccApply(){
+var active=ccSel.length>0&&ccSel.length<ccAvail.length;
+ccChips.forEach(function(b,i){
+b.classList.toggle('on',ccSel.indexOf(b.getAttribute('data-cc'))>=0);
+b.style.display=(ccOpen||i<CC_LIMIT)?'':'none';});
+if(ccMore){ccMore.textContent=ccOpen?'收起':
+('展开全部（+'+(ccChips.length-CC_LIMIT)+'）');}
+if(ccClear){ccClear.style.display=active?'':'none';}
 [].slice.call(document.querySelectorAll('table.rank tbody tr')).forEach(function(tr){
-tr.style.display=ccfShow(ccfSel,avail.length,tr.getAttribute('data-cc'))?'':'none';});
-ccfBtn.textContent=!active?'全部国家':
-(ccfSel.length<=3?ccfSel.join(' / '):'已选 '+ccfSel.length+' 国');
-try{sessionStorage.setItem('pool-cc-filter',JSON.stringify(ccfSel));}catch(e){}}
-ccfBtn.addEventListener('click',function(ev){ev.stopPropagation();
-ccfPanel.style.display=ccfPanel.style.display==='none'?'block':'none';});
-document.addEventListener('click',function(ev){
-if(ccfPanel.style.display!=='none'&&!ccfPanel.contains(ev.target)
-&&ev.target!==ccfBtn){ccfPanel.style.display='none';}});
-ccfBoxes().forEach(function(b){b.addEventListener('change',function(){
-ccfSel=ccfBoxes().filter(function(x){return x.checked;})
-.map(function(x){return x.value;});ccfApply();});});
-var ccfClear=document.getElementById('ccf-clear');
-if(ccfClear){ccfClear.addEventListener('click',function(){ccfSel=[];ccfApply();});}
-ccfApply();}
+tr.style.display=ccShow(ccSel,ccAvail.length,tr.getAttribute('data-cc'))?'':'none';});
+try{sessionStorage.setItem('pool-cc-filter',JSON.stringify(ccSel));}catch(e){}}
+ccChips.forEach(function(b){b.addEventListener('click',function(){
+var cc=b.getAttribute('data-cc'), i=ccSel.indexOf(cc);
+if(i>=0){ccSel.splice(i,1);}else{ccSel.push(cc);}
+ccApply();});});
+if(ccMore){ccMore.addEventListener('click',function(){ccOpen=!ccOpen;
+try{sessionStorage.setItem('pool-cc-expand',ccOpen?'1':'0');}catch(e){}
+ccApply();});}
+if(ccClear){ccClear.addEventListener('click',function(){ccSel=[];ccApply();});}
+ccApply();}
 var sortState=null;
 try{sortState=JSON.parse(sessionStorage.getItem('pool-sort')||'null');
 if(sortState&&typeof sortState.k!=='string'){sortState=null;}}catch(e){sortState=null;}
@@ -1063,7 +1133,7 @@ sel.value=j.settings.country;curCountry=j.settings.country;break;}}}}
 if(!watchUntil)return;
 var note=document.getElementById('country-note');
 if(j.exit&&((watchTarget==='' )||(j.exit.country_code===watchTarget))){
-watchUntil=0;note.textContent='已切换到 '+(j.exit.country||watchTarget)+'。';toast('国家切换完成');}
+watchUntil=0;note.textContent='已切换到 '+(j.exit_country_name||watchTarget)+'。';toast('国家切换完成');}
 else if(Date.now()>watchUntil){watchUntil=0;
 note.textContent='切换超时，可去日志查看。';}};
 </script>""" % (
