@@ -2082,6 +2082,7 @@ check "排名表横滚只在卡内（rank-wrap 容器 + overflow-x:auto + 表格
 check "页面级横向溢出收口（html/body overflow-x + 卡片 overflow:hidden）" "grep -qF 'html,body{overflow-x:hidden;overflow-x:clip}' lib/vpngate_console.py && grep -qF 'margin-bottom:12px;overflow:hidden' lib/vpngate_console.py"
 check "国家下拉取消复位与轮询护栏（取消回调复位 + 弹窗打开时轮询不碰下拉）" "grep -q 'function cancelConfirm' lib/vpngate_console.py && grep -qF '_modalCancelCb=cancelCb||null' lib/vpngate_console.py && grep -qF 'function(){sel.value=curCountry;}' lib/vpngate_console.py && grep -qF \"getElementById('m-box').style.display!=='block'\" lib/vpngate_console.py"
 check "节点池概览行口径（池总数原样、住宅数加「可用」标注）" "grep -q '住宅节点总数（池' lib/vpngate_console.py && grep -qF '可用 <b>%s</b> 个' lib/vpngate_console.py && ! grep -q '池共' lib/vpngate_console.py"
+check "计数口径静态锁（Chip/概览/国家选项按 ranking 行数、控制台不再拿 residential 字段计数）" "grep -q 'def ranking_by_country' lib/vpngate_console.py && test \$(grep -c 'ranking_by_country(status)' lib/vpngate_console.py) -ge 3 && ! grep -q 'get(\"pool_residential_by_country\")' lib/vpngate_console.py"
 check "时间成对文案不拆行（刷新行两行对齐 + 状态/日志时间 nowrap）" "grep -qF '.ref-lab{display:inline-block;width:3em}' lib/vpngate_console.py && grep -q 'ref-line' lib/vpngate_console.py && grep -q 'mono small nw' lib/vpngate_console.py && grep -q 'mono small mut nw' lib/vpngate_console.py"
 check "控制台节点池独立成页（/nodes 路由、标签顺序总览/节点/控制/日志）" "grep -q 'def nodes_body' lib/vpngate_console.py && grep -q '(\"/\", \"总览\"), (\"/nodes\", \"节点\"), (\"/control\", \"控制\"), (\"/logs\", \"日志\")' lib/vpngate_console.py && grep -q 'path == \"/nodes\"' lib/vpngate_console.py"
 check "控制台手动切换接口与信号（switch-node + switch.request）" "grep -q '/api/switch-node' lib/vpngate_console.py && grep -q 'switch.request' lib/vpngate_console.py && grep -q 'def request_switch_node' lib/vpngate_console.py"
@@ -2114,7 +2115,15 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 base = {'state': 'up', 'country_pref': 'JP', 'pool_total': 90,
         'pool_refreshed_at': 1700000000, 'pool_next_refresh_at': 1700000900,
         'pool_ranking': []}
+def rk(cc, n, start=0):
+    return [{'rank': start + i + 1, 'hostname': 'h-%s-%d' % (cc, i),
+             'ip': '198.51.100.%d' % (start + i + 1), 'country_code': cc,
+             'isp': 'ISP', 'score': 100, 'speed': 1000, 'clean': 100,
+             'tier': '干净', 'latency_ms': 10.0, 'loss_pct': 0.0}
+            for i in range(n)]
+rank17 = rk('KR', 9) + rk('JP', 8, 9)
 st = dict(base, exit={'ip': '203.0.113.9', 'country_code': 'KR', 'isp': 'X', 'residential': True},
+          pool_ranking=rank17,
           pool_residential_by_country={'JP': 8, 'KR': 9})
 h = m.nodes_body(st, False, {'country': 'JP'})
 if '韩国 · 9' in h and '日本 · 8' in h: print("CHIP_TEXT_OK")
@@ -2122,17 +2131,35 @@ if h.index('data-cc="KR"') < h.index('data-cc="JP"'): print("CHIP_ORDER_OK")
 if 'data-cc="KR">韩国 · 9 <span class="cchip-cur">当前</span>' in h: print("CHIP_CURRENT_OK")
 if 'id="cc-more"' not in h and '<b>17</b> 个 · <b>2</b> 个国家' in h: print("CHIP_SMALL_OK")
 codes = ['JP', 'KR', 'US', 'TH', 'VN', 'MX', 'DE', 'FR', 'GB', 'AU', 'CA', 'SG', 'IN', 'BR', 'RU']
-pool = {cc: 30 - i for i, cc in enumerate(codes)}
-h2 = m.nodes_body(dict(base, exit={'country_code': 'JP'}, pool_residential_by_country=pool), False, {'country': 'JP'})
+rankfold = []
+for i, cc in enumerate(codes):
+    rankfold += rk(cc, 30 - i, len(rankfold))
+h2 = m.nodes_body(dict(base, exit={'country_code': 'JP'}, pool_ranking=rankfold,
+                       pool_residential_by_country={cc: 1 for cc in codes}), False, {'country': 'JP'})
 if h2.count('class="cchip"') == 15 and '展开全部（+3）' in h2: print("CHIP_FOLD_OK")
-h3 = m.nodes_body(dict(base, exit=None, pool_residential_by_country={'JP': 8, 'KR': 9}), False, {'country': 'JP'})
+h3 = m.nodes_body(dict(base, exit=None, pool_ranking=rank17,
+                       pool_residential_by_country={'JP': 8, 'KR': 9}), False, {'country': 'JP'})
 if 'data-cc="JP">日本 · 8 <span class="cchip-cur">当前</span>' in h3: print("CHIP_FALLBACK_OK")
+# 计数口径回归（2026-12-09 截图实报）：ranking 与 residential 故意
+# 不一致——Chip/概览/控制页选项一律按 ranking 行数，residential 里
+# 有、ranking 里 0 行的国家（US/VN）不许出现（点了也筛不出行）。
+st4 = dict(base, exit=None, pool_ranking=rk('JP', 3) + rk('KR', 1, 3),
+           pool_residential_by_country={'JP': 3, 'KR': 5, 'US': 2, 'VN': 4})
+h4 = m.nodes_body(st4, False, {'country': 'JP'})
+if '日本 · 3' in h4 and '韩国 · 1' in h4 and 'data-cc="US"' not in h4 \
+        and 'data-cc="VN"' not in h4 and '<b>4</b> 个 · <b>2</b> 个国家' in h4:
+    print("RANK_CALIBER_OK")
+hc = m.control_body({'country': 'JP', 'route_all': False, 'enabled': True, 'port': 17928}, st4)
+if 'JP（日本）· 3 个可用' in hc and 'KR（韩国）· 1 个可用' in hc and 'US（美国）' not in hc:
+    print("RANK_CALIBER_CONTROL_OK")
 PYEOF
 ) >/tmp/vps-tools-chips.out 2>&1
 check "国家 Chip：中文名+数量且按数量降序（渲染）" "grep -q CHIP_TEXT_OK /tmp/vps-tools-chips.out && grep -q CHIP_ORDER_OK /tmp/vps-tools-chips.out"
 check "国家 Chip：当前标记在出口国、无出口回落偏好国（渲染）" "grep -q CHIP_CURRENT_OK /tmp/vps-tools-chips.out && grep -q CHIP_FALLBACK_OK /tmp/vps-tools-chips.out"
 check "国家 Chip：不超过 12 个不折叠、概览行带总数与国家数（渲染）" "grep -q CHIP_SMALL_OK /tmp/vps-tools-chips.out"
 check "国家 Chip：超过 12 个折叠并带展开全部（+N）（渲染）" "grep -q CHIP_FOLD_OK /tmp/vps-tools-chips.out"
+check "计数口径：Chip 与可用总数按 ranking 行数（residential 不一致时以 ranking 为准）" "grep -q RANK_CALIBER_OK /tmp/vps-tools-chips.out"
+check "计数口径：控制页国家选项可用数同按 ranking 行数" "grep -q RANK_CALIBER_CONTROL_OK /tmp/vps-tools-chips.out"
 ( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-console-sh
   rm -rf /tmp/vps-tools-console-sh
   source lib/core.sh; source lib/vpngate.sh
@@ -2230,13 +2257,13 @@ if phase == "stub":
     assert "实测延迟" in body and "官方速度" in body and "官方分" in body; print("S_RANK_COLS")
     assert "12 ms" in body and "96 Mbps" in body and "120 Mbps" in body and "10%" in body and "丢包率" in body; print("S_RANK_MEASURED")
     assert 'class="cchip' in body and 'data-cc="KR"' in body and 'data-cc="JP"' in body; print("S_CHIP_UI")
-    assert "韩国 · 5" in body and "日本 · 3" in body; print("S_CHIP_COUNTS")
-    assert body.index('data-cc="KR"') < body.index('data-cc="JP"'); print("S_CHIP_ORDER")
+    assert "日本 · 3" in body and "韩国 · 1" in body and "韩国 · 5" not in body; print("S_CHIP_COUNTS")
+    assert body.index('data-cc="JP"') < body.index('data-cc="KR"'); print("S_CHIP_ORDER")
     assert 'data-cc="JP">日本 · 3 <span class="cchip-cur">当前</span>' in body; print("S_CHIP_CURRENT")
     assert "pool-cc-filter" in body and "ccApply" in body and 'id="cc-clear"' in body; print("S_CHIP_FILTER_JS")
     assert 'id="ccf-btn"' not in body and "ccf-box" not in body and "ms-panel" not in body; print("S_CHIP_NO_OLD")
-    assert "<b>8</b> 个 · <b>2</b> 个国家" in body; print("S_CHIP_OVERVIEW")
-    assert '可用 <b>8</b> 个 · <b>2</b> 个国家' in body and '住宅节点总数（池 90）' in body; print("S_POOL_OVERVIEW_COPY")
+    assert "<b>4</b> 个 · <b>2</b> 个国家" in body; print("S_CHIP_OVERVIEW")
+    assert '可用 <b>4</b> 个 · <b>2</b> 个国家' in body and '住宅节点总数（池 90）' in body; print("S_POOL_OVERVIEW_COPY")
     assert "权威分" in body and "Scamalytics" in body and ">95<" in body; print("S_RANK_EXT")
     assert 'class="sortable"' in body and 'data-s-lat' in body and 'data-k="loss"' in body; print("S_SORT_UI")
     assert '排序仅影响显示' in body and 'data-ip="198.51.100.21"' in body; print("S_SORT_NOTE")

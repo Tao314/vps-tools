@@ -292,6 +292,25 @@ def read_status():
     return st, stale
 
 
+def ranking_by_country(status):
+    """按 pool_ranking 实际行数统计各国节点数 -> {CC: n}。
+
+    排名表就是经探活/清洁度过滤后的可切换名单，节点页 Chip、概览
+    「可用 N 个 · M 个国家」与控制页国家选项的计数一律以它为准
+    （用户 2026-12-09 截图实报后定）：不再用原始候选口径的
+    pool_residential_by_country——那是过滤前的数，会出现 Chip
+    标 1 个、点开表格 0 行的对不上。守护进程补入的当前节点行
+    也在 ranking 里，同样计入（它就是真实一行）。"""
+    counts = {}
+    ranking = (status or {}).get("pool_ranking")
+    if isinstance(ranking, list):
+        for e in ranking:
+            if isinstance(e, dict):
+                cc = e.get("country_code") or ""
+                counts[cc] = counts.get(cc, 0) + 1
+    return counts
+
+
 # --- 事件（日志页与总览共用同一数据源） ---
 # 来源一：守护进程日志 vpngate.log，行首 "YYYY-MM-DD HH:MM:SS "，按关键词分三类：
 #   含 漂移/隧道已建立 -> 切换；含 失败/异常/错误/未过/淘汰 -> 错误；其余 -> 信息（仅「全部」里显示）。
@@ -765,10 +784,10 @@ def nodes_body(status, stale, settings):
         parts.append(
             '<div class="banner">守护进程无响应，状态可能已过期。'
             '排查提示：systemd 服务名 vpngate-gw。</div>')
-    pool = (status or {}).get("pool_residential_by_country") or {}
+    pool = ranking_by_country(status)
     pref = (status or {}).get("country_pref", settings["country"])
     # 国家 Chip 流（分布与过滤合一，用户 2026-12-09 方案一拍板）：Chip 按
-    # 各国住宅数降序（同数按代码），当前出口国家（无出口时回落偏好国家）
+    # 各国榜单行数降序（同数按代码），当前出口国家（无出口时回落偏好国家）
     # 带独立「当前」小标记；点击 Chip 即多选过滤排名表，语义同旧下拉过滤
     # （不选=全部、sessionStorage 保留、国家消失自动剔除），旧分布大列表
     # 与旧过滤下拉一并删除，同一信息只剩 Chip 一处表示。
@@ -1008,7 +1027,9 @@ setTimeout(function(){location.reload();},600);}}).catch(function(){});},2000);}
 
 
 def control_body(settings, status):
-    pool = (status or {}).get("pool_residential_by_country") or {}
+    # 国家选项的「N 个可用」与节点页同口径：按 pool_ranking 行数
+    # 统计（见 ranking_by_country），不用原始候选池的住宅数。
+    pool = ranking_by_country(status)
     cur_country = settings["country"]
     opts = []
     for cc, n in sorted(pool.items(), key=lambda kv: -kv[1]):
@@ -1016,7 +1037,7 @@ def control_body(settings, status):
         opts.append('<option value="%s"%s>%s（%s）· %s 个可用</option>'
                     % (esc(cc), sel, esc(cc), esc(country_name(cc)), esc(n)))
     if cur_country and cur_country not in pool:
-        opts.insert(0, '<option value="%s" selected>%s（%s）· 当前池内无节点</option>'
+        opts.insert(0, '<option value="%s" selected>%s（%s）· 当前无可用节点</option>'
                     % (esc(cur_country), esc(cur_country), esc(country_name(cur_country))))
     opts.append('<option value=""%s>不限 · 按节点质量自动选</option>'
                 % (' selected' if cur_country == "" else ""))
