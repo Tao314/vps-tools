@@ -2074,6 +2074,8 @@ assert src.index('country-err') < src.index('country-note'), 'country-err 不紧
 \""
 check "控制台轮询成功自动清全部错误槽（clearAllErrs 接入 pollBadge）" "grep -q 'function clearAllErrs' lib/vpngate_console.py && grep -q 'clearAllErrs();' lib/vpngate_console.py && grep -q 'querySelectorAll' lib/vpngate_console.py"
 check "控制台轮询失败不停摆（间隔轮询保留）" "grep -q 'setInterval(pollBadge,10000)' lib/vpngate_console.py"
+check "会话 Cookie 持久化（7 天 Max-Age 常量接入、清除仍 Max-Age=0）" "grep -q 'SESSION_COOKIE_MAX_AGE = 7 \* 24 \* 3600' lib/vpngate_console.py && grep -q 'Max-Age=%d' lib/vpngate_console.py && grep -q 'Max-Age=0' lib/vpngate_console.py"
+check "前端 401 统一跳登录页（goLogin/登录页防循环/四处 fetch 全判 401）" "grep -q 'function goLogin' lib/vpngate_console.py && grep -qF \"location.pathname!=='/login'\" lib/vpngate_console.py && grep -q 'location.replace' lib/vpngate_console.py && test \$(grep -c 'r.status===401' lib/vpngate_console.py) -ge 4"
 check "控制台操作成功清对应槽位且开关随轮询回真值" "grep -q \"clearErr('route-err')\" lib/vpngate_console.py && grep -q \"clearErr('enabled-err')\" lib/vpngate_console.py && grep -q \"clearErr('country-err')\" lib/vpngate_console.py && grep -q 'j.settings.route_all' lib/vpngate_console.py && grep -q 'j.settings.enabled' lib/vpngate_console.py"
 check "总览刷新错误槽紧挨刷新按钮（pool-err 槽位与写入点）" "grep -q 'pool-err' lib/vpngate_console.py && grep -q \"getElementById('pool-err')\" lib/vpngate_console.py"
 check "总览网关状态徽章与标题同行（不再另起一行）" "grep -q '<h2>网关状态 <span id=\"ov-state\">' lib/vpngate_console.py && ! grep -q '<div class=\"rowline\"><span id=\"ov-state\">' lib/vpngate_console.py"
@@ -2392,12 +2394,12 @@ elif phase == "proxy":
     st, hd, _ = req(op, "POST", base + "/login",
                     {"username": "allen314", "password": "allen314"}, headers=fwd)
     sc = hd.get("Set-Cookie", "")
-    assert st == 302 and "; Secure" in sc and "Domain=" not in sc; print("P_COOKIE_SECURE")
+    assert st == 302 and "; Secure" in sc and "Domain=" not in sc and "Max-Age=604800" in sc; print("P_COOKIE_SECURE")
     op2 = opener()
     st, hd, _ = req(op2, "POST", base + "/login",
                     {"username": "allen314", "password": "allen314"})
     sc = hd.get("Set-Cookie", "")
-    assert st == 302 and "Secure" not in sc and "Domain=" not in sc; print("P_COOKIE_PLAIN")
+    assert st == 302 and "Secure" not in sc and "Domain=" not in sc and "Max-Age=604800" in sc; print("P_COOKIE_PLAIN")
     xff = {"X-Forwarded-For": "198.51.100.7"}
     op3 = opener()
     for _ in range(5):

@@ -74,6 +74,7 @@ USERNAME = "allen314"
 INITIAL_PASSWORD = "allen314"
 PBKDF2_ITER = 200000
 SESSION_IDLE = 24 * 3600          # 空闲超时 24 小时（已定）
+SESSION_COOKIE_MAX_AGE = 7 * 24 * 3600  # Cookie 持久 7 天（604800）：iOS 关浏览器/被杀不丢 Cookie；服务端会话仍按 SESSION_IDLE 过期，过期后前端凭 401 跳登录页
 LOGIN_FAIL_LIMIT = 5              # 同 IP 连续失败 5 次
 LOGIN_LOCK_SECONDS = 600          # 锁定 10 分钟
 STATUS_STALE_SECONDS = 60         # status.json 超过 60 秒未更新 = 守护进程无响应
@@ -604,9 +605,14 @@ function toast(msg){var t=document.getElementById('toast');if(!t){t=document.cre
 t.id='toast';document.body.appendChild(t);}t.textContent=msg;t.style.display='block';
 setTimeout(function(){t.style.display='none';},2600);}
 function csrf(){var m=document.querySelector('meta[name=csrf]');return m?m.content:'';}
+var _loginJumped=false;
+function goLogin(){if(_loginJumped)return;_loginJumped=true;
+if(location.pathname!=='/login'){location.replace('/login');}}
 function postJSON(url,data,btn){if(btn){btn.disabled=true;}
 return fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf()},
-body:JSON.stringify(data)}).then(function(r){return r.json().then(function(j){return {st:r.status,j:j};});})
+body:JSON.stringify(data)}).then(function(r){if(r.status===401){goLogin();
+return {st:401,j:{ok:false,error:'未登录'}};}
+return r.json().then(function(j){return {st:r.status,j:j};});})
 .then(function(x){if(btn){btn.disabled=false;}return x;})
 .catch(function(e){if(btn){btn.disabled=false;}return {st:0,j:{ok:false,error:'网络错误'}};});}
 var _modalCb=null,_modalCancelCb=null;
@@ -639,7 +645,9 @@ function hydrateTs(){var es=document.querySelectorAll('[data-ts]');
 for(var i=0;i<es.length;i++){var sec=parseInt(es[i].getAttribute('data-ts'),10);
 if(sec>0){es[i].textContent=(es[i].getAttribute('data-tsfmt')==='md')?fmtTsMd(sec):fmtTs(sec);}}}
 document.addEventListener('DOMContentLoaded',hydrateTs);
-function pollBadge(){fetch('/api/status').then(function(r){return r.json();}).then(function(j){
+function pollBadge(){fetch('/api/status').then(function(r){
+if(r.status===401){goLogin();return null;}return r.json();}).then(function(j){
+if(!j)return;
 clearAllErrs();
 var b=document.getElementById('top-badge');if(!b)return;
 b.innerHTML=j.daemon_down?badgeHTML('none'):badgeHTML(j.state,j.exit_country_name);
@@ -973,7 +981,8 @@ poolWatch=setInterval(function(){
 if(Date.now()-started>40000){clearInterval(poolWatch);poolWatch=null;
 b.disabled=false;b.textContent='立即刷新';
 document.getElementById('pool-err').textContent='刷新超时，请稍后再看';return;}
-fetch('/api/status').then(function(r){return r.json();}).then(function(j){
+fetch('/api/status').then(function(r){if(r.status===401){goLogin();return{};}
+return r.json();}).then(function(j){
 if(j.pool_refreshed_at&&j.pool_refreshed_at!==poolRefreshedAt){
 clearInterval(poolWatch);poolWatch=null;poolRefreshedAt=j.pool_refreshed_at;
 try{sessionStorage.setItem('pool-refresh-done',
@@ -1065,7 +1074,8 @@ switchWatch=setInterval(function(){
 if(Date.now()-started>90000){clearInterval(switchWatch);switchWatch=null;
 tr.classList.remove('switching');
 toast('切换超时，可能已失败，请去日志页看原因');return;}
-fetch('/api/status').then(function(r){return r.json();}).then(function(j){
+fetch('/api/status').then(function(r){if(r.status===401){goLogin();return{};}
+return r.json();}).then(function(j){
 if(j.current_node&&j.current_node.ip===switchTarget){
 clearInterval(switchWatch);switchWatch=null;
 toast('已切换到 '+switchTarget);
@@ -1369,11 +1379,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _session_cookie(self, value, clear=False):
         """会话 Cookie：不绑 Domain、Path=/；实际协议为 https 时才带 Secure
-        （明文直连调试时不带，否则浏览器不肯回送、登不进去）。"""
+        （明文直连调试时不带，否则浏览器不肯回送、登不进去）。非清除时带
+        Max-Age 做持久 Cookie（无 Max-Age 的会话级 Cookie 在 iOS 上关掉
+        浏览器就丢，标签页快照还在、Cookie 没了，只剩陈旧页面假活）。"""
         if clear:
             c = "vpngate_session=; HttpOnly; Path=/; Max-Age=0"
         else:
-            c = "vpngate_session=%s; HttpOnly; Path=/; SameSite=Strict" % value
+            c = ("vpngate_session=%s; HttpOnly; Path=/; SameSite=Strict"
+                 "; Max-Age=%d" % (value, SESSION_COOKIE_MAX_AGE))
         if self._is_https():
             c += "; Secure"
         return c
