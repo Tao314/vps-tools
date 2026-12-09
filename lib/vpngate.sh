@@ -20,10 +20,10 @@ VPNGATE_DAEMON="${VPNGATE_LIB_DIR}/vpngate.py"
 vpngate_installed() { [[ "$(get_state vpngate_installed)" = "1" || -f "$VPNGATE_UNIT" ]]; }
 vpngate_running() { systemctl is-active --quiet "$VPNGATE_SERVICE" 2>/dev/null; }
 
-vpngate_write_settings() { # vpngate_write_settings <国家码|""> <端口> <enabled 0|1>：从零生成/覆盖 settings.json（保留未知键），格式与守护进程 load_settings 严格一致
-  local country="$1" port="$2" enabled="$3"
+vpngate_write_settings() { # vpngate_write_settings <国家码|""> <端口> <enabled 0|1> [route_all 0|1]：从零生成/覆盖 settings.json（保留未知键），格式与守护进程 load_settings 严格一致；route_all 缺省 = 保持现值（settings 优先、默认关），守护进程不读这个键、只供接线与控制台看
+  local country="$1" port="$2" enabled="$3" route_all="${4:-$(vpngate_setting route_all)}"
   mkdir -p "$VPNGATE_HOME"
-  VPNGATE_SETTINGS_FILE="$VPNGATE_SETTINGS" VPNGATE_W_COUNTRY="$country" VPNGATE_W_PORT="$port" VPNGATE_W_ENABLED="$enabled" python3 - <<'PYEOF'
+  VPNGATE_SETTINGS_FILE="$VPNGATE_SETTINGS" VPNGATE_W_COUNTRY="$country" VPNGATE_W_PORT="$port" VPNGATE_W_ENABLED="$enabled" VPNGATE_W_ROUTE_ALL="$route_all" python3 - <<'PYEOF'
 import json, os
 path = os.environ["VPNGATE_SETTINGS_FILE"]
 data = {}
@@ -37,6 +37,7 @@ except Exception:
 data["country"] = os.environ.get("VPNGATE_W_COUNTRY", "JP")
 data["port"] = int(os.environ.get("VPNGATE_W_PORT", "17928"))
 data["enabled"] = os.environ.get("VPNGATE_W_ENABLED", "1") == "1"
+data["route_all"] = os.environ.get("VPNGATE_W_ROUTE_ALL", "0") == "1"
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(data, f, ensure_ascii=False, indent=2)
@@ -45,10 +46,10 @@ PYEOF
   chmod 600 "$VPNGATE_SETTINGS" 2>/dev/null || true
 }
 
-vpngate_setting() { # vpngate_setting <country|port|enabled> -> 有效设置（settings.json 优先，缺失/非法回退默认，与守护进程同一口径）
+vpngate_setting() { # vpngate_setting <country|port|enabled|route_all> -> 有效设置（settings.json 优先，缺失/非法回退默认，与守护进程同一口径；route_all 默认关）
   VPNGATE_SETTINGS_FILE="$VPNGATE_SETTINGS" VPNGATE_KEY="$1" python3 - <<'PYEOF'
 import json, os, sys
-s = {"country": "JP", "port": 17928, "enabled": True}
+s = {"country": "JP", "port": 17928, "enabled": True, "route_all": False}
 try:
     with open(os.environ["VPNGATE_SETTINGS_FILE"], encoding="utf-8") as f:
         raw = json.load(f)
@@ -61,6 +62,8 @@ try:
             s["port"] = p
         if isinstance(raw.get("enabled"), bool):
             s["enabled"] = raw["enabled"]
+        if isinstance(raw.get("route_all"), bool):
+            s["route_all"] = raw["route_all"]
 except Exception:
     pass
 v = s[os.environ["VPNGATE_KEY"]]
@@ -113,7 +116,7 @@ WantedBy=multi-user.target"
     printf '%s\n' "$unit_content" > "$VPNGATE_UNIT"
     systemctl daemon-reload; systemctl enable --now "$VPNGATE_SERVICE"
   fi
-  set_state vpngate_installed 1; set_state vpngate_enabled 1; set_state vpngate_country "$country"; set_state vpngate_port "$port"
+  set_state vpngate_installed 1; set_state vpngate_enabled 1; set_state vpngate_country "$country"; set_state vpngate_port "$port"; set_state vpngate_route_all "$(vpngate_setting route_all)"
   info "VPNGate 网关安装完成：SOCKS 127.0.0.1:${port}（只绑本机，上层核心把命中规则的流量递过来即可）"
 }
 
@@ -154,7 +157,7 @@ vpngate_set_port() { # vpngate_set_port [端口]：无参时询问；SOCKS 只�
 
 vpngate_status_view() {
   echo "已安装：$(vpngate_installed && echo 是 || echo 否)  运行：$(vpngate_running && echo 运行中 || echo 未运行)"
-  echo "设置：出口国家 $(vpngate_setting country | sed 's/^$/不限/')  SOCKS 127.0.0.1:$(vpngate_setting port)  启用：$(vpngate_setting enabled)"
+  echo "设置：出口国家 $(vpngate_setting country | sed 's/^$/不限/')  SOCKS 127.0.0.1:$(vpngate_setting port)  启用：$(vpngate_setting enabled)  全部流量走住宅出口：$([[ "$(vpngate_route_all)" = "1" ]] && echo 开 || echo 关)"
   if [[ -f "$VPNGATE_STATUS" ]]; then
     VPNGATE_STATUS_FILE="$VPNGATE_STATUS" python3 - <<'PYEOF'
 import json, os
@@ -178,6 +181,54 @@ PYEOF
   fi
 }
 
+# ================= 全量接线总开关（第二步：核心接线） =================
+# route_all 是 v1 唯一的接线开关：开 = 客户端全部流量经网关 SOCKS 走住宅出口，关 = 全部不接。
+# 逐条规则（按域名/IP/网段分流）是 v2 的事，设计保留在 docs/vpngate-console-spec.md，本步不实现。
+# 开关的事实源是 state 的 vpngate_route_all，vpngate_write_settings 时投影进 settings.json 的 route_all 键；
+# 守护进程不读这个键（隧道照旧按 enabled 保持热备），拨动开关只重写核心接线、切换即时生效。
+# 失败口径：开关开着而隧道断了，流量宁可失败也不许回落直连——接线生成时不给任何直连兜底。
+vpngate_route_all() { # -> 1/0：state 的 vpngate_route_all（脚本侧事实源）
+  [[ "$(get_state vpngate_route_all)" = "1" ]] && echo 1 || echo 0
+}
+
+vpngate_socks_port() { # -> 网关 SOCKS 端口（settings.json 投影，缺失回退默认 17928）
+  vpngate_setting port
+}
+
+vpngate_gateway_active() { # -> 0=网关在 state 里是启用状态且 SOCKS 端口合法（接线意义上的“开”）
+  [[ "$(get_state vpngate_enabled)" = "1" ]] || return 1
+  valid_port "$(vpngate_socks_port)"
+}
+
+vpngate_apply() { # vpngate_apply：按总开关把接线写进/撤出已装核心（Xray 走 xray_vpngate_apply、Hy2 走 hy2_vpngate_apply）；mode=on 当且仅当 网关启用 && route_all 开。守护进程只提供 SOCKS 口，不重启。
+  step "应用全量接线到 Xray / Hysteria2"
+  local port mode="off" failed=0 did=0
+  port="$(vpngate_socks_port)"
+  if vpngate_gateway_active && [[ "$(vpngate_route_all)" = "1" ]]; then mode="on"; fi
+  if [[ -n "${XRAY_CONFIG:-}" && -f "$XRAY_CONFIG" ]] && declare -F xray_vpngate_apply >/dev/null 2>&1; then
+    did=1; xray_vpngate_apply "$mode" "$port" || failed=1
+  fi
+  if [[ -n "${HY2_CONFIG:-}" && -f "$HY2_CONFIG" ]] && declare -F hy2_vpngate_apply >/dev/null 2>&1; then
+    did=1; hy2_vpngate_apply "$mode" "$port" || failed=1
+  fi
+  if [[ "$did" = "0" ]]; then warn "没找到 Xray / Hysteria2 的配置文件，没有可接线的核心（先装协议再拨开关）。"; return 0; fi
+  if [[ "$failed" != "0" ]]; then error "至少一个核心接线失败，失败的那边旧配置已保留、没有重启。"; return 1; fi
+  info "接线处理完成（VPNGate 守护进程只提供 SOCKS 口，不用重启）。"
+}
+
+vpngate_route_all_set() { # vpngate_route_all_set <0|1>：总开关的唯一写入口——写 state -> 投影 settings.json -> 立即 apply；控制台（第三步）也调这个函数，不许绕过它直接改键
+  local v="$1"
+  [[ "$v" = "1" || "$v" = "0" ]] || { error "route_all 只接受 0 或 1。"; return 1; }
+  set_state vpngate_route_all "$v"
+  vpngate_write_settings "$(vpngate_setting country)" "$(vpngate_setting port)" "$(vpngate_setting enabled)" "$v"
+  if [[ "$v" = "1" ]]; then info "全部流量走住宅出口：已开（开关开着而隧道断了，流量会失败、不会回落直连）"; else info "全部流量走住宅出口：已关"; fi
+  vpngate_apply
+}
+
+vpngate_route_all_toggle() { # 管理菜单项：拨动总开关
+  if [[ "$(vpngate_route_all)" = "1" ]]; then vpngate_route_all_set 0; else vpngate_route_all_set 1; fi
+}
+
 vpngate_manage_menu() {
   if ! vpngate_installed; then
     echo "VPNGate 网关还没安装。"
@@ -186,7 +237,7 @@ vpngate_manage_menu() {
   fi
   while true; do
     clear 2>/dev/null || true
-    echo "== 管理 VPNGate 网关 =="; echo "运行：$(vpngate_running && echo 运行中 || echo 未运行)  国家：$(vpngate_setting country | sed 's/^$/不限/')  SOCKS：127.0.0.1:$(vpngate_setting port)"
+    echo "== 管理 VPNGate 网关 =="; echo "运行：$(vpngate_running && echo 运行中 || echo 未运行)  国家：$(vpngate_setting country | sed 's/^$/不限/')  SOCKS：127.0.0.1:$(vpngate_setting port)  全部流量走住宅出口：$([[ "$(vpngate_route_all)" = "1" ]] && echo 开 || echo 关)"
     echo "1) 查看状态"
     echo "2) 启动"
     echo "3) 停止"
@@ -194,6 +245,7 @@ vpngate_manage_menu() {
     echo "5) 改出口国家"
     echo "6) 改 SOCKS 端口"
     echo "7) 卸载"
+    echo "8) 全部流量走住宅出口：$([[ "$(vpngate_route_all)" = "1" ]] && echo 开（点此关） || echo 关（点此开）)"
     echo "0) 返回"
     read -rp "选： " c
     case "$c" in
@@ -202,6 +254,7 @@ vpngate_manage_menu() {
       5) vpngate_set_country; pause;;
       6) vpngate_set_port; pause;;
       7) vpngate_uninstall; pause;;
+      8) vpngate_route_all_toggle; pause;;
       0) return 0;;
       *) echo "无效选项。";;
     esac

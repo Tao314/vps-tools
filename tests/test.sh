@@ -1144,6 +1144,423 @@ check "干跑改端口：settings 更新为新端口" "grep -q '^VG_SET_PORT2=17
 check "干跑 vpngate 子命令：未安装时先提示安装" "printf 'n\n' | VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-vpngate3 bash vps-tools.sh vpngate 2>/dev/null | grep -q '还没安装'"
 check "干跑 --help 带 vpngate" "bash vps-tools.sh --help | grep -q vpngate"
 
+# 20. VPNGate 网关第二步（核心接线）：route_all 总开关——开 = 客户端全量经 SOCKS 走住宅出口，关 = 两边配置逐字节不变（回归红线）；逐条规则是 v2、本步不实现
+check "接线函数齐全（xray/hy2/vpngate 三侧）" "grep -q '^xray_vpngate_apply()' lib/xray.sh && grep -q '^hy2_vpngate_apply()' lib/hysteria2.sh && grep -q '^vpngate_apply()' lib/vpngate.sh && grep -q '^vpngate_route_all_set()' lib/vpngate.sh"
+check "逐条规则已回退干净（无 rules/规则引擎/ACL 表达式映射）" "! grep -q 'rules\.json' lib/vpngate.sh lib/xray.sh lib/hysteria2.sh && ! grep -q 'vpngate_rules_engine' lib/vpngate.sh && ! grep -q 'suffix(' lib/hysteria2.sh && ! grep -q 'vpngate_rules_menu' lib/vpngate.sh"
+check "接线不带 sniffing（全量靠入站兜底路由、域名走 SOCKS 远端解析）" "! grep -q '\"sniffing\"' lib/xray.sh"
+check "route_all 投影与菜单开关齐全" "grep -q 'route_all' lib/vpngate.sh && grep -q '全部流量走住宅出口' lib/vpngate.sh && grep -q '8) vpngate_route_all_toggle' lib/vpngate.sh"
+check "Hy2 接线无直连兜底（隧道断了宁可失败不回落）" "grep -q 'outbound: vpngate' lib/hysteria2.sh && ! grep -q 'outbound: direct' lib/hysteria2.sh"
+# 开关存储：settings.json 的 route_all 默认 false、set 写入口同步 state+settings、其他设置改动不丢这个键
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-gw2a VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-gw2a-backup VPS_TOOLS_LOG=/tmp/vps-tools-gw2a.log
+  rm -rf /tmp/vps-tools-gw2a /tmp/vps-tools-gw2a-backup; mkdir -p /tmp/vps-tools-gw2a
+  source lib/core.sh; source lib/vpngate.sh
+  vpngate_write_settings JP 17928 1
+  python3 -c "
+import json
+d = json.load(open('/tmp/vps-tools-gw2a/vpngate/settings.json'))
+print('RA_DEFAULT=' + repr(d.get('route_all')))
+"
+  vpngate_route_all_set 1 >/dev/null
+  echo "RA_STATE1=$(get_state vpngate_route_all)"
+  python3 -c "
+import json
+d = json.load(open('/tmp/vps-tools-gw2a/vpngate/settings.json'))
+print('RA_SET1=' + repr(d.get('route_all')))
+"
+  vpngate_set_country KR >/dev/null
+  python3 -c "
+import json
+d = json.load(open('/tmp/vps-tools-gw2a/vpngate/settings.json'))
+print('RA_AFTER_CC=' + repr(d.get('route_all')) + '/' + str(d.get('country')))
+"
+  vpngate_route_all_set 0 >/dev/null
+  echo "RA_STATE0=$(get_state vpngate_route_all)"
+  python3 -c "
+import json
+d = json.load(open('/tmp/vps-tools-gw2a/vpngate/settings.json'))
+print('RA_SET0=' + repr(d.get('route_all')))
+"
+) >/tmp/vps-tools-gw2a.out 2>&1
+check "route_all 默认 false 落进 settings.json" "grep -q '^RA_DEFAULT=False$' /tmp/vps-tools-gw2a.out"
+check "route_all 开：state 与 settings 同步为开" "grep -q '^RA_STATE1=1$' /tmp/vps-tools-gw2a.out && grep -q '^RA_SET1=True$' /tmp/vps-tools-gw2a.out"
+check "route_all 改国家后不丢（投影保留）" "grep -q '^RA_AFTER_CC=True/KR$' /tmp/vps-tools-gw2a.out"
+check "route_all 关：state 与 settings 同步为关" "grep -q '^RA_STATE0=0$' /tmp/vps-tools-gw2a.out && grep -q '^RA_SET0=False$' /tmp/vps-tools-gw2a.out"
+# Xray 接线（非干跑真写临时配置，systemctl 与 xray 本体打桩；fixture 照安装模板：VLESS 无 tag + trojan-x-in + 既有 routing 规则）
+vg_xray_inspect() { # vg_xray_inspect <config.json> <输出文件>：打印 vpngate-out 出站/兜底规则/VLESS tag 落点（验结构不验文本）
+  python3 - "$1" > "$2" <<'VGXPYEOF'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+tag = "vpngate-out"
+obs = [o for o in (cfg.get("outbounds") or []) if o.get("tag") == tag]
+print("VG_OUT_N=" + str(len(obs)))
+if obs:
+    s = (obs[0].get("settings") or {}).get("servers") or [{}]
+    print("VG_OUT_ADDR=" + str(s[0].get("address")) + ":" + str(s[0].get("port")))
+rules = (cfg.get("routing") or {}).get("rules") or []
+mine = [r for r in rules if r.get("outboundTag") == tag]
+print("VG_CATCH_N=" + str(len(mine)))
+if mine:
+    print("VG_CATCH_NET=" + str(mine[0].get("network")))
+    print("VG_CATCH_TAGS=" + ",".join(sorted(mine[0].get("inboundTag") or [])))
+    print("VG_CATCH_FIRST=" + ("1" if rules and rules[0].get("outboundTag") == tag else "0"))
+pre = [r for r in rules if r.get("outboundTag") == "blocked"]
+print("VG_PRE=" + ("1" if pre else "0"))
+vl = [ib for ib in (cfg.get("inbounds") or []) if ib.get("protocol") == "vless"]
+print("VG_VLESS_TAG=" + (str(vl[0].get("tag")) if vl and vl[0].get("tag") else ""))
+VGXPYEOF
+}
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-gw2b VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-gw2b-backup VPS_TOOLS_LOG=/tmp/vps-tools-gw2b.log
+  rm -rf /tmp/vps-tools-gw2b /tmp/vps-tools-gw2b-backup; mkdir -p /tmp/vps-tools-gw2b
+  source lib/core.sh; source lib/xray.sh; source lib/vpngate.sh
+  XRAY_CONFIG=/tmp/vps-tools-gw2b/config.json
+  XRAY_BIN=/tmp/vps-tools-gw2b/xray-stub; printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
+  systemctl() { echo "SYSTEMCTL $*" >> /tmp/vps-tools-gw2b/systemctl.log; return 0; }
+  cat > "$XRAY_CONFIG" <<'JSON'
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    { "port": 20443, "protocol": "vless",
+      "settings": { "clients": [{ "id": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision" }], "decryption": "none" },
+      "streamSettings": { "network": "tcp", "security": "reality",
+        "realitySettings": { "show": false, "dest": "www.microsoft.com:443", "xver": 0, "serverNames": ["www.microsoft.com"], "privateKey": "dummypriv", "shortIds": ["abcd1234abcd1234"] } } },
+    { "tag": "trojan-x-in", "port": 10443, "protocol": "trojan",
+      "settings": { "clients": [{ "password": "txpw123" }], "fallbacks": [{ "dest": "127.0.0.1:80", "xver": 0 }] },
+      "streamSettings": { "network": "tcp", "security": "tls",
+        "tlsSettings": { "certificates": [{ "certificateFile": "/tmp/vps-tools-gw2b/certs/example.com.crt", "keyFile": "/tmp/vps-tools-gw2b/certs/example.com.key" }], "alpn": ["http/1.1"] } } }
+  ],
+  "outbounds": [ { "protocol": "freedom", "tag": "direct" }, { "protocol": "blackhole", "tag": "blocked" } ],
+  "routing": { "domainStrategy": "IPIfNonMatch", "rules": [ { "type": "field", "domain": ["domain:blocked.example"], "outboundTag": "blocked" } ] }
+}
+JSON
+  sha0=$(sha256sum "$XRAY_CONFIG" | cut -d' ' -f1)
+  set_state vpngate_enabled 0; set_state vpngate_route_all 1
+  vpngate_apply >/dev/null
+  sha1=$(sha256sum "$XRAY_CONFIG" | cut -d' ' -f1)
+  [[ "$sha0" = "$sha1" ]] && echo OFF_DISABLED_OK || echo OFF_DISABLED_BAD
+  set_state vpngate_enabled 1; set_state vpngate_route_all 0
+  vpngate_apply >/dev/null
+  sha2=$(sha256sum "$XRAY_CONFIG" | cut -d' ' -f1)
+  [[ "$sha0" = "$sha2" ]] && echo OFF_SWITCH_OK || echo OFF_SWITCH_BAD
+  set_state vpngate_route_all 1
+  vpngate_apply >/dev/null
+  vg_xray_inspect "$XRAY_CONFIG" /tmp/vps-tools-gw2b-on.inspect
+  sha3=$(sha256sum "$XRAY_CONFIG" | cut -d' ' -f1)
+  vpngate_apply >/dev/null
+  sha4=$(sha256sum "$XRAY_CONFIG" | cut -d' ' -f1)
+  [[ "$sha3" = "$sha4" ]] && echo IDEMPOTENT_OK || echo IDEMPOTENT_BAD
+  set_state vpngate_route_all 0
+  vpngate_apply >/dev/null
+  vg_xray_inspect "$XRAY_CONFIG" /tmp/vps-tools-gw2b-off.inspect
+) >/tmp/vps-tools-gw2b.out 2>&1
+check "Xray 红线：网关未启用时（route_all 开）配置逐字节不变" "grep -q OFF_DISABLED_OK /tmp/vps-tools-gw2b.out"
+check "Xray 红线：route_all 关时（网关启用）配置逐字节不变" "grep -q OFF_SWITCH_OK /tmp/vps-tools-gw2b.out"
+check "Xray 接线：vpngate-out 出站唯一且指向 127.0.0.1:17928" "grep -q '^VG_OUT_N=1$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_OUT_ADDR=127.0.0.1:17928$' /tmp/vps-tools-gw2b-on.inspect"
+check "Xray 接线：兜底规则唯一、tcp,udp、覆盖两入站且排最前" "grep -q '^VG_CATCH_N=1$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_CATCH_NET=tcp,udp$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_CATCH_TAGS=trojan-x-in,vless-in$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_CATCH_FIRST=1$' /tmp/vps-tools-gw2b-on.inspect"
+check "Xray 接线：VLESS 补 tag vless-in、既有规则保留" "grep -q '^VG_VLESS_TAG=vless-in$' /tmp/vps-tools-gw2b-on.inspect && grep -q '^VG_PRE=1$' /tmp/vps-tools-gw2b-on.inspect"
+check "Xray 接线：重复 apply 幂等（字节不变）" "grep -q IDEMPOTENT_OK /tmp/vps-tools-gw2b.out"
+check "Xray 撤线：出站/兜底规则/VLESS tag 全清、既有规则保留" "grep -q '^VG_OUT_N=0$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_CATCH_N=0$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_VLESS_TAG=$' /tmp/vps-tools-gw2b-off.inspect && grep -q '^VG_PRE=1$' /tmp/vps-tools-gw2b-off.inspect"
+# Hy2 接线（非干跑真写临时配置，systemctl 与 hysteria 本体打桩；fixture 照安装模板：绑定 listen + 微软伪装 + Salamander）
+vg_hy2_inspect() { # vg_hy2_inspect <config.yaml> <输出文件>：打印 vpngate 出站/ACL 兜底与既有设置落点
+  python3 - "$1" > "$2" <<'VGHYPYEOF'
+import sys
+try:
+    import yaml
+except Exception:
+    print("HY_YAML_MISSING")
+    sys.exit(0)
+c = yaml.safe_load(open(sys.argv[1]))
+obs = c.get("outbounds") or []
+vg = [o for o in obs if isinstance(o, dict) and o.get("name") == "vpngate"]
+print("HY_OUT_N=" + str(len(vg)))
+if vg:
+    print("HY_OUT_ADDR=" + str((vg[0].get("socks5") or {}).get("addr")))
+rules = ((c.get("acl") or {}).get("rules")) or []
+print("HY_RULES_N=" + str(len(rules)))
+print("HY_CATCH=" + (str(rules[0].get("outbound")) if rules else ""))
+print("HY_CATCH_MATCH=" + (str(rules[0].get("match")) if rules else ""))
+print("HY_AUTHPW=" + str((c.get("auth") or {}).get("password")))
+print("HY_MASQ=" + str(((c.get("masquerade") or {}).get("proxy") or {}).get("url")))
+print("HY_OBFSPW=" + str(((c.get("obfs") or {}).get("salamander") or {}).get("password")))
+print("HY_LISTEN=" + str(c.get("listen")))
+VGHYPYEOF
+}
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-gw2c VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-gw2c-backup VPS_TOOLS_LOG=/tmp/vps-tools-gw2c.log
+  rm -rf /tmp/vps-tools-gw2c /tmp/vps-tools-gw2c-backup; mkdir -p /tmp/vps-tools-gw2c
+  source lib/core.sh; source lib/hysteria2.sh; source lib/vpngate.sh
+  HY2_CONFIG=/tmp/vps-tools-gw2c/config.yaml
+  HY2_BIN=/tmp/vps-tools-gw2c/hy2-stub; cat > "$HY2_BIN" <<'STUB'
+#!/bin/sh
+# 桩要学真二进制两点：server 起得来就留进程（探针冒烟靠这个判活）；hysteria 靠扩展名判配置格式—— -c 文件不以 .yaml/.yml 结尾启动即失败（真机 Unsupported Config Type 实证）
+if [ "$1" = "server" ]; then
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "-c" ]; then
+      case "$a" in *.yaml|*.yml) ;; *) exit 1 ;; esac
+    fi
+    prev="$a"
+  done
+  exec sleep 30
+fi
+exit 0
+STUB
+  chmod +x "$HY2_BIN"
+  systemctl() { echo "SYSTEMCTL $*" >> /tmp/vps-tools-gw2c/systemctl.log; return 0; }
+  cat > "$HY2_CONFIG" <<'YAML'
+listen: 10.0.0.173:30443
+tls:
+  cert: /tmp/vps-tools-gw2c/certs/example.com.crt
+  key: /tmp/vps-tools-gw2c/certs/example.com.key
+auth:
+  type: password
+  password: 'hy2pw123456'
+quic:
+  initStreamReceiveWindow: 8388608
+  maxStreamReceiveWindow: 8388608
+  initConnReceiveWindow: 20971520
+  maxConnReceiveWindow: 20971520
+  maxIdleTimeout: 60s
+  keepAlivePeriod: 10s
+masquerade:
+  type: proxy
+  proxy:
+    # 伪装站默认微软
+    url: https://www.microsoft.com
+    rewriteHost: true
+obfs:
+  type: salamander
+  salamander:
+    password: 'obfspw123456'
+YAML
+  set_state hy2_obfs_enabled 1
+  sha0=$(sha256sum "$HY2_CONFIG" | cut -d' ' -f1)
+  set_state vpngate_enabled 1; set_state vpngate_route_all 0
+  vpngate_apply >/dev/null
+  sha1=$(sha256sum "$HY2_CONFIG" | cut -d' ' -f1)
+  [[ "$sha0" = "$sha1" ]] && echo OFF_SWITCH_OK || echo OFF_SWITCH_BAD
+  set_state vpngate_route_all 1
+  vpngate_apply >/dev/null
+  vg_hy2_inspect "$HY2_CONFIG" /tmp/vps-tools-gw2c-on.inspect
+  sha2=$(sha256sum "$HY2_CONFIG" | cut -d' ' -f1)
+  vpngate_apply >/dev/null
+  sha3=$(sha256sum "$HY2_CONFIG" | cut -d' ' -f1)
+  [[ "$sha2" = "$sha3" ]] && echo IDEMPOTENT_OK || echo IDEMPOTENT_BAD
+  set_state vpngate_route_all 0
+  vpngate_apply >/dev/null
+  vg_hy2_inspect "$HY2_CONFIG" /tmp/vps-tools-gw2c-off.inspect
+) >/tmp/vps-tools-gw2c.out 2>&1
+check "Hy2 红线：route_all 关时 apply 后配置逐字节不变" "grep -q OFF_SWITCH_OK /tmp/vps-tools-gw2c.out"
+check "Hy2 接线：vpngate 出站唯一且指向 127.0.0.1:17928" "grep -q '^HY_OUT_N=1$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_OUT_ADDR=127.0.0.1:17928$' /tmp/vps-tools-gw2c-on.inspect"
+check "Hy2 接线：默认出口为 vpngate（acl 单条无 match 兜底）" "grep -q '^HY_RULES_N=1$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_CATCH=vpngate$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_CATCH_MATCH=None$' /tmp/vps-tools-gw2c-on.inspect"
+check "Hy2 接线：既有设置全保留（密码/伪装/混淆/绑定 listen）" "grep -q '^HY_AUTHPW=hy2pw123456$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_MASQ=https://www.microsoft.com$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_OBFSPW=obfspw123456$' /tmp/vps-tools-gw2c-on.inspect && grep -q '^HY_LISTEN=10.0.0.173:30443$' /tmp/vps-tools-gw2c-on.inspect"
+check "Hy2 接线：重复 apply 幂等（字节不变）" "grep -q IDEMPOTENT_OK /tmp/vps-tools-gw2c.out"
+check "Hy2 撤线：outbounds/acl 全清、既有设置仍保留" "grep -q '^HY_OUT_N=0$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_RULES_N=0$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_AUTHPW=hy2pw123456$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_MASQ=https://www.microsoft.com$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_OBFSPW=obfspw123456$' /tmp/vps-tools-gw2c-off.inspect && grep -q '^HY_LISTEN=10.0.0.173:30443$' /tmp/vps-tools-gw2c-off.inspect"
+# apply 干跑：开关开时两边都只打印计划、不动配置
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-gw2d VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-gw2d-backup VPS_TOOLS_LOG=/tmp/vps-tools-gw2d.log
+  rm -rf /tmp/vps-tools-gw2d /tmp/vps-tools-gw2d-backup; mkdir -p /tmp/vps-tools-gw2d
+  source lib/core.sh; source lib/xray.sh; source lib/hysteria2.sh; source lib/vpngate.sh
+  XRAY_CONFIG=/tmp/vps-tools-gw2d/config.json; printf '{}\n' > "$XRAY_CONFIG"
+  HY2_CONFIG=/tmp/vps-tools-gw2d/config.yaml; printf 'listen: :30443\n' > "$HY2_CONFIG"
+  set_state vpngate_enabled 1; set_state vpngate_route_all 1
+  sha0=$(sha256sum "$XRAY_CONFIG" "$HY2_CONFIG" | sha256sum | cut -d' ' -f1)
+  vpngate_apply
+  sha1=$(sha256sum "$XRAY_CONFIG" "$HY2_CONFIG" | sha256sum | cut -d' ' -f1)
+  [[ "$sha0" = "$sha1" ]] && echo DRY_BYTES_OK || echo DRY_BYTES_BAD
+) >/tmp/vps-tools-gw2d.out 2>&1
+check "apply 干跑：Xray 与 Hy2 都打印接线计划（mode=on）" "grep -q '干跑] Xray 接线：mode=on' /tmp/vps-tools-gw2d.out && grep -q '干跑] Hysteria2 接线：mode=on' /tmp/vps-tools-gw2d.out"
+check "apply 干跑：两边配置都没动" "grep -q DRY_BYTES_OK /tmp/vps-tools-gw2d.out"
+# 原生校验闸回归（cc2 真机实证三坑：xray run -test 靠扩展名判格式、无后缀临时文件必失败；hysteria 2.13.0 没有 acl test 子命令；Hy2 探针自己的临时文件同样靠扩展名判格式、无 .yaml 后缀启动即 Unsupported Config Type 秒退）：
+# PATH 桩二进制模拟真二进制的脾气并记录 argv，让「二进制在才跑」的两道闸在本地也被真正执行到，而不是被跳过
+check "Xray 原生闸口径：校验临时文件带 .json 后缀" "grep -q 'mktemp --suffix=.json' lib/xray.sh"
+check "Hy2 原生闸口径：acl test 已删除、改探针冒烟校验" "! grep -q 'acl test' lib/hysteria2.sh && grep -q '^hy2_vpngate_probe_ok()' lib/hysteria2.sh"
+check "Hy2 探针口径：探针临时文件带 .yaml 后缀" "grep -q 'mktemp --suffix=.yaml' lib/hysteria2.sh"
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-gw2e VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-gw2e-backup VPS_TOOLS_LOG=/tmp/vps-tools-gw2e.log
+  rm -rf /tmp/vps-tools-gw2e /tmp/vps-tools-gw2e-backup /tmp/vps-tools-gw2e-bin; mkdir -p /tmp/vps-tools-gw2e /tmp/vps-tools-gw2e-bin
+  cat > /tmp/vps-tools-gw2e-bin/xray <<'STUB'
+#!/bin/sh
+# 桩 xray：记录 argv；run -test 学真二进制靠扩展名判格式—— -config 不以 .json 结尾就失败
+echo "XRAY $*" >> /tmp/vps-tools-gw2e/stub.log
+if [ "$1" = "run" ]; then
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "-config" ]; then
+      case "$a" in *.json) exit 0 ;; *) exit 1 ;; esac
+    fi
+    prev="$a"
+  done
+  exit 1
+fi
+exit 0
+STUB
+  cat > /tmp/vps-tools-gw2e-bin/hysteria <<'STUB'
+#!/bin/sh
+# 桩 hysteria：记录 argv；学真二进制（2.13.0）没有 acl 子命令、且靠扩展名判配置格式（-c 文件不以 .yaml/.yml 结尾启动即失败，真机 Unsupported Config Type 实证）；server 起得来就留进程（exec sleep 顶替），HY2_STUB_FAIL=1 时起不来
+echo "HY2 $*" >> /tmp/vps-tools-gw2e/stub.log
+case "$1" in
+  acl) exit 2 ;;
+  server)
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "-c" ]; then
+        case "$a" in *.yaml|*.yml) ;; *) exit 1 ;; esac
+      fi
+      prev="$a"
+    done
+    echo "$$" >> /tmp/vps-tools-gw2e/server.pids
+    if [ -n "${HY2_STUB_FAIL:-}" ]; then exit 1; fi
+    exec sleep 30 ;;
+esac
+exit 0
+STUB
+  chmod +x /tmp/vps-tools-gw2e-bin/xray /tmp/vps-tools-gw2e-bin/hysteria
+  export PATH="/tmp/vps-tools-gw2e-bin:$PATH"
+  source lib/core.sh; source lib/xray.sh; source lib/hysteria2.sh; source lib/vpngate.sh
+  XRAY_CONFIG=/tmp/vps-tools-gw2e/config.json; XRAY_BIN="$(command -v xray)"
+  HY2_CONFIG=/tmp/vps-tools-gw2e/config.yaml; HY2_BIN="$(command -v hysteria)"
+  systemctl() { echo "SYSTEMCTL $*" >> /tmp/vps-tools-gw2e/systemctl.log; return 0; }
+  cat > "$XRAY_CONFIG" <<'JSON'
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    { "port": 20443, "protocol": "vless",
+      "settings": { "clients": [{ "id": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision" }], "decryption": "none" },
+      "streamSettings": { "network": "tcp", "security": "reality",
+        "realitySettings": { "show": false, "dest": "www.microsoft.com:443", "xver": 0, "serverNames": ["www.microsoft.com"], "privateKey": "dummypriv", "shortIds": ["abcd1234abcd1234"] } } },
+    { "tag": "trojan-x-in", "port": 10443, "protocol": "trojan",
+      "settings": { "clients": [{ "password": "txpw123" }], "fallbacks": [{ "dest": "127.0.0.1:80", "xver": 0 }] },
+      "streamSettings": { "network": "tcp", "security": "tls",
+        "tlsSettings": { "certificates": [{ "certificateFile": "/tmp/vps-tools-gw2e/certs/example.com.crt", "keyFile": "/tmp/vps-tools-gw2e/certs/example.com.key" }], "alpn": ["http/1.1"] } } }
+  ],
+  "outbounds": [ { "protocol": "freedom", "tag": "direct" }, { "protocol": "blackhole", "tag": "blocked" } ],
+  "routing": { "domainStrategy": "IPIfNonMatch", "rules": [ { "type": "field", "domain": ["domain:blocked.example"], "outboundTag": "blocked" } ] }
+}
+JSON
+  cat > "$HY2_CONFIG" <<'YAML'
+listen: 10.0.0.173:30443
+tls:
+  cert: /tmp/vps-tools-gw2e/certs/example.com.crt
+  key: /tmp/vps-tools-gw2e/certs/example.com.key
+auth:
+  type: password
+  password: 'hy2pw123456'
+quic:
+  initStreamReceiveWindow: 8388608
+  maxStreamReceiveWindow: 8388608
+  initConnReceiveWindow: 20971520
+  maxConnReceiveWindow: 20971520
+  maxIdleTimeout: 60s
+  keepAlivePeriod: 10s
+masquerade:
+  type: proxy
+  proxy:
+    # 伪装站默认微软
+    url: https://www.microsoft.com
+    rewriteHost: true
+obfs:
+  type: salamander
+  salamander:
+    password: 'obfspw123456'
+YAML
+  set_state hy2_obfs_enabled 1
+  set_state vpngate_enabled 1; set_state vpngate_route_all 1
+  vpngate_apply >/dev/null; echo "APPLY_RC=$?"
+  vg_xray_inspect "$XRAY_CONFIG" /tmp/vps-tools-gw2e-xray.inspect
+  vg_hy2_inspect "$HY2_CONFIG" /tmp/vps-tools-gw2e-hy2.inspect
+  clean=1
+  if [[ -f /tmp/vps-tools-gw2e/server.pids ]]; then
+    while read -r spid; do kill -0 "$spid" 2>/dev/null && clean=0; done < /tmp/vps-tools-gw2e/server.pids
+  fi
+  [[ "$clean" = "1" ]] && echo PROBE_CLEAN_OK || echo PROBE_CLEAN_BAD
+) >/tmp/vps-tools-gw2e.out 2>&1
+check "原生闸在场：apply 返回成功" "grep -q '^APPLY_RC=0$' /tmp/vps-tools-gw2e.out"
+check "原生闸在场：接线照样落点（Xray 出站 + Hy2 出站都在）" "grep -q '^VG_OUT_N=1$' /tmp/vps-tools-gw2e-xray.inspect && grep -q '^HY_OUT_N=1$' /tmp/vps-tools-gw2e-hy2.inspect"
+check "Xray 闸真被执行：桩收到 run -test 且临时文件带 .json 后缀" "grep -qE 'run -test -config [^ ]*\.json' /tmp/vps-tools-gw2e/stub.log"
+check "Hy2 探针真被执行：桩收到 server 实起、且没走 acl" "grep -q '^HY2 server -c ' /tmp/vps-tools-gw2e/stub.log && ! grep -q '^HY2 acl' /tmp/vps-tools-gw2e/stub.log"
+check "Hy2 探针真被执行：桩收到的探针配置带 .yaml 后缀（桩已学扩展名判格式，无后缀会被 APPLY_RC 等断言测出）" "grep -qE '^HY2 server -c [^ ]*\.yaml' /tmp/vps-tools-gw2e/stub.log"
+check "Hy2 探针进程已清理干净（无残留）" "grep -q PROBE_CLEAN_OK /tmp/vps-tools-gw2e.out"
+# 负向：探针里 server 起不来（桩模拟配置坏）时，Hy2 闸必须拦住 apply、旧配置逐字节不动
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-gw2f VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-gw2f-backup VPS_TOOLS_LOG=/tmp/vps-tools-gw2f.log HY2_STUB_FAIL=1
+  rm -rf /tmp/vps-tools-gw2f /tmp/vps-tools-gw2f-backup; mkdir -p /tmp/vps-tools-gw2f
+  export PATH="/tmp/vps-tools-gw2e-bin:$PATH"
+  source lib/core.sh; source lib/hysteria2.sh; source lib/vpngate.sh
+  HY2_CONFIG=/tmp/vps-tools-gw2f/config.yaml; HY2_BIN="$(command -v hysteria)"
+  systemctl() { echo "SYSTEMCTL $*" >> /tmp/vps-tools-gw2f/systemctl.log; return 0; }
+  cat > "$HY2_CONFIG" <<'YAML'
+listen: 10.0.0.173:30443
+tls:
+  cert: /tmp/vps-tools-gw2f/certs/example.com.crt
+  key: /tmp/vps-tools-gw2f/certs/example.com.key
+auth:
+  type: password
+  password: 'hy2pw123456'
+masquerade:
+  type: proxy
+  proxy:
+    url: https://www.microsoft.com
+    rewriteHost: true
+YAML
+  set_state hy2_obfs_enabled 0
+  set_state vpngate_enabled 1; set_state vpngate_route_all 1
+  sha0=$(sha256sum "$HY2_CONFIG" | cut -d' ' -f1)
+  rc=0; vpngate_apply >/dev/null || rc=$? # 子壳带 set -e（lib/core.sh），失败调用必须用 || 接住，否则断言行跑不到
+  sha1=$(sha256sum "$HY2_CONFIG" | cut -d' ' -f1)
+  [[ "$rc" != "0" && "$sha0" = "$sha1" ]] && echo HY2_GATE_BLOCK_OK || echo "HY2_GATE_BLOCK_BAD rc=$rc"
+) >/tmp/vps-tools-gw2f.out 2>&1
+check "Hy2 闸真拦得住：server 起不来时 apply 失败且配置逐字节不变" "grep -q HY2_GATE_BLOCK_OK /tmp/vps-tools-gw2f.out"
+
+# 21. Xray 配置序列化统一（用户定案 round trip 逐字节）：模板与 apply 共用 xray_json_dump 一个序列化出口；
+# fixture 必须用模板路径实际生成（不是 apply 自家写出的）——cc2 实证老模板手写紧凑格式、apply 重排成缩进格式，开->关对不齐
+check "序列化唯一出口：indent 字面只在 xray_json_dump 里出现一次" "[ \"$(grep -c 'indent=2' lib/xray.sh)\" = '1' ] && grep -q '^xray_json_dump()' lib/xray.sh"
+check "四条写路径（模板/heal/trojanx/接线变换）都经 xray_json_dump 收口" "[ \"$(grep -c 'xray_json_dump \"' lib/xray.sh)\" -ge 4 ]"
+# 形态一：纯 VLESS 模板
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-ser21a VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-ser21a-backup VPS_TOOLS_LOG=/tmp/vps-tools-ser21a.log
+  rm -rf /tmp/vps-tools-ser21a /tmp/vps-tools-ser21a-backup; mkdir -p /tmp/vps-tools-ser21a
+  source lib/core.sh; source lib/xray.sh
+  detect_os_arch
+  xray_install example.com 20443 >/dev/null 2>&1
+  cp /tmp/xray-config.json /tmp/vps-tools-ser21a/fixture.json
+) >/dev/null 2>&1
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-ser21a VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-ser21a-backup VPS_TOOLS_LOG=/tmp/vps-tools-ser21a.log
+  source lib/core.sh; source lib/xray.sh
+  XRAY_CONFIG=/tmp/vps-tools-ser21a/config.json
+  cp /tmp/vps-tools-ser21a/fixture.json "$XRAY_CONFIG"
+  XRAY_BIN=/tmp/vps-tools-ser21a/xray-stub; printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
+  systemctl() { return 0; }
+  xray_json_dump /tmp/vps-tools-ser21a/fixture.json /tmp/vps-tools-ser21a/canon.json && cmp -s /tmp/vps-tools-ser21a/fixture.json /tmp/vps-tools-ser21a/canon.json && echo RT_CANON_OK || echo RT_CANON_BAD
+  sha_fx=$(sha256sum /tmp/vps-tools-ser21a/fixture.json | cut -d' ' -f1)
+  xray_vpngate_apply on 17928 >/dev/null
+  vg_xray_inspect "$XRAY_CONFIG" /tmp/vps-tools-ser21a-on.inspect
+  sha_on=$(sha256sum "$XRAY_CONFIG" | cut -d' ' -f1)
+  [[ "$sha_on" != "$sha_fx" ]] && echo RT_ON_CHANGED_OK || echo RT_ON_CHANGED_BAD
+  xray_vpngate_apply off 17928 >/dev/null
+  cmp -s /tmp/vps-tools-ser21a/fixture.json "$XRAY_CONFIG" && echo RT_PLAIN_OK || echo RT_PLAIN_BAD
+) >/tmp/vps-tools-ser21a.out 2>&1
+check "round trip（纯 VLESS）：模板产物本身即统一序列化格式" "grep -q RT_CANON_OK /tmp/vps-tools-ser21a.out"
+check "round trip（纯 VLESS）：接线开真改动且落点对（出站+兜底、只覆盖 vless-in）" "grep -q RT_ON_CHANGED_OK /tmp/vps-tools-ser21a.out && grep -q '^VG_OUT_N=1$' /tmp/vps-tools-ser21a-on.inspect && grep -q '^VG_CATCH_N=1$' /tmp/vps-tools-ser21a-on.inspect && grep -q '^VG_CATCH_TAGS=vless-in$' /tmp/vps-tools-ser21a-on.inspect"
+check "round trip（纯 VLESS）：开->关后与模板逐字节一致" "grep -q RT_PLAIN_OK /tmp/vps-tools-ser21a.out"
+# 形态二：trojan-x 开的模板（密码带特殊字符，顺带验 JSON 转义往返不丢字节）
+( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-ser21b VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-ser21b-backup VPS_TOOLS_LOG=/tmp/vps-tools-ser21b.log
+  rm -rf /tmp/vps-tools-ser21b /tmp/vps-tools-ser21b-backup; mkdir -p /tmp/vps-tools-ser21b
+  source lib/core.sh; source lib/xray.sh
+  detect_os_arch
+  xray_install example.com 20443 1 'txpw$!x"y' 10443 >/dev/null 2>&1
+  cp /tmp/xray-config.json /tmp/vps-tools-ser21b/fixture.json
+) >/dev/null 2>&1
+( export VPS_TOOLS_DRY_RUN=0 VPS_TOOLS_DIR=/tmp/vps-tools-ser21b VPS_TOOLS_BACKUP_DIR=/tmp/vps-tools-ser21b-backup VPS_TOOLS_LOG=/tmp/vps-tools-ser21b.log
+  source lib/core.sh; source lib/xray.sh
+  XRAY_CONFIG=/tmp/vps-tools-ser21b/config.json
+  cp /tmp/vps-tools-ser21b/fixture.json "$XRAY_CONFIG"
+  XRAY_BIN=/tmp/vps-tools-ser21b/xray-stub; printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"; chmod +x "$XRAY_BIN"
+  systemctl() { return 0; }
+  xray_json_dump /tmp/vps-tools-ser21b/fixture.json /tmp/vps-tools-ser21b/canon.json && cmp -s /tmp/vps-tools-ser21b/fixture.json /tmp/vps-tools-ser21b/canon.json && echo RT_CANON_OK || echo RT_CANON_BAD
+  xray_vpngate_apply on 17928 >/dev/null
+  vg_xray_inspect "$XRAY_CONFIG" /tmp/vps-tools-ser21b-on.inspect
+  xray_vpngate_apply off 17928 >/dev/null
+  cmp -s /tmp/vps-tools-ser21b/fixture.json "$XRAY_CONFIG" && echo RT_TX_OK || echo RT_TX_BAD
+) >/tmp/vps-tools-ser21b.out 2>&1
+check "round trip（trojan-x 开）：模板产物本身即统一序列化格式" "grep -q RT_CANON_OK /tmp/vps-tools-ser21b.out"
+check "round trip（trojan-x 开）：接线开落点对（兜底覆盖 trojan-x-in 与 vless-in）" "grep -q '^VG_OUT_N=1$' /tmp/vps-tools-ser21b-on.inspect && grep -q '^VG_CATCH_TAGS=trojan-x-in,vless-in$' /tmp/vps-tools-ser21b-on.inspect"
+check "round trip（trojan-x 开）：开->关后与模板逐字节一致" "grep -q RT_TX_OK /tmp/vps-tools-ser21b.out"
+
 echo "----"
 echo "通过 $PASS，失败 $FAIL"
 [[ "$FAIL" -eq 0 ]]

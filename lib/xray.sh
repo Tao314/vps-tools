@@ -15,6 +15,33 @@ XRAY_DEFAULT_SNI="www.microsoft.com"
 # 不是 lib/trojan.sh 那个独立 Trojan-GFW 二进制；老 Trojan 客户端连它无感，服务端流量归 Xray 管（tag 预留给将来路由生成）。
 TROJANX_DEFAULT_PORT="10443"
 TROJANX_TAG="trojan-x-in"
+XRAY_VPNGATE_TAG="vpngate-out" # VPNGate 网关接线（xray_vpngate_apply）的 socks 出站 tag；routing 兜底规则的 outboundTag 也是它
+XRAY_VLESS_TAG="vless-in" # 接线时给 VLESS 入站补的 tag（安装模板里它没 tag，兜底规则靠 inboundTag 匹配必须有）；撤线时摘掉
+
+# --- Xray 配置 JSON 序列化口径（全仓唯一出口，用户 2026-12-09 定案：round trip 必须逐字节）---
+# 所有写 Xray 配置的路径（安装模板、xray_heal_config、trojanx_apply、xray_vpngate_transform）
+# 产出的最终字节都必须经 xray_json_dump 落盘，口径固定为：python3 json.dump（缩进两格、
+# ensure_ascii=False）+ 文件末尾一个换行；键序 = dict 插入序（json.load 保留文档原序、
+# 模板按固定顺序构建 dict），不排序、不丢字段，数值表示（端口等整数）经解析/写回原样往返。
+# 各变换的 python 只产中间结果、最终格式一律由本函数收口——否则模板格式与 apply 重写格式
+# 永远对不齐，开关一个来回字节就变（cc2 真机实证：老模板手写紧凑、apply 重排成缩进）。
+# 存量影响：老安装模板是手写紧凑格式，存量配置在首次发生实际重写（heal 真改动 / trojan-x
+# 开关 / VPNGate 接线开关任一）时一次性收敛为本口径，此后字节稳定；从未触发重写的存量
+# 配置不会被碰（各 apply 的 no-op 红线不变）。
+xray_json_dump() { # xray_json_dump <源文件> <目标文件>：解析源 JSON、按统一口径写目标（先全量解析再写，源=目标也安全）
+  local src="$1" dst="$2"
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$src" "$dst" <<'PYEOF'
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+with open(sys.argv[2], "w") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+PYEOF
+}
 
 xray_installed() { [[ -x "$XRAY_BIN" && -f "$XRAY_CONFIG" ]]; }
 xray_running() { systemctl is-active --quiet xray.service 2>/dev/null; }
@@ -76,7 +103,7 @@ for ib in cfg.get("inbounds", []):
     if not final:
         final = ids[0]
 with open(dst, "w") as f:
-    json.dump(cfg, f, indent=2, ensure_ascii=False); f.write("\n")
+    json.dump(cfg, f, ensure_ascii=False) # 只产中间结果，最终格式由调用方经 xray_json_dump 收口
 print(("1" if changed else "0") + " " + final)
 PYEOF
   out="$(python3 "$py" "$XRAY_CONFIG" "$tmp" "$sni" "$(xray_gen_short_id)" 2>/dev/null || true)"
@@ -87,6 +114,7 @@ PYEOF
     set_state xray_short_id "$sid"; info "状态里的 Xray shortId 是空的，已从配置回读并保存。"
   fi
   if [[ "$changed" != "1" ]]; then rm -f "$tmp"; return 0; fi
+  xray_json_dump "$tmp" "$tmp" || { error "修正后的 Xray 配置序列化失败，原配置没动。"; rm -f "$tmp"; return 0; }
   bak="$(backup_file "$XRAY_CONFIG" "xray-heal")"; [[ -n "$bak" ]] && info "修正 Xray 配置前已备份原配置：$bak"
   if validate_json "$tmp"; then
     atomic_write "$XRAY_CONFIG" "$tmp"
@@ -187,7 +215,42 @@ xray_install() { # xray_install <域名> <端口> [trojanx开关 0/1] [trojanx�
       || { error "生成 trojan-x 入站失败（需要 python3 做 JSON 转义）。"; rm -rf "$workdir"; return 1; }
     trojanx_frag=", $trojanx_obj"
   fi
-  cat > /tmp/xray-config.json <<EOF
+  # 模板不再手写 heredoc 拼 JSON 格式（手写紧凑格式与 apply 的 python 重写格式对不齐，
+  # round trip 不可能逐字节，cc2 实证）：python 构建配置对象 -> xray_json_dump 统一序列化。
+  # python3 不可用时回退老 heredoc——那种环境里 heal/trojanx/vpngate 等重写路径同样跑不了，
+  # 配置只由安装写，格式统一无从谈起，保住「能装」优先。
+  if command -v python3 >/dev/null 2>&1; then
+    local rawcfg; rawcfg="$(mktemp)"
+    if ! python3 - "$port" "$uuid" "$sni" "$priv" "$sid" "$trojanx_obj" > "$rawcfg" <<'PYEOF'
+import json, sys
+port, uuid, sni, priv, sid, txraw = sys.argv[1:7]
+cfg = {
+    "log": {"loglevel": "warning"},
+    "inbounds": [{
+        "port": int(port), "protocol": "vless",
+        "settings": {"clients": [{"id": uuid, "flow": "xtls-rprx-vision"}], "decryption": "none"},
+        "streamSettings": {
+            "network": "tcp", "security": "reality",
+            "realitySettings": {
+                "show": False, "dest": sni + ":443", "xver": 0,
+                "serverNames": [sni], "privateKey": priv, "shortIds": [sid]
+            }
+        }
+    }],
+    "outbounds": [
+        {"protocol": "freedom", "tag": "direct"},
+        {"protocol": "blackhole", "tag": "blocked"}
+    ]
+}
+if txraw:
+    cfg["inbounds"].append(json.loads(txraw))
+json.dump(cfg, sys.stdout, ensure_ascii=False)
+PYEOF
+    then error "生成 Xray 配置失败，未写入。"; rm -f "$rawcfg"; rm -rf "$workdir"; return 1; fi
+    xray_json_dump "$rawcfg" /tmp/xray-config.json || { error "生成 Xray 配置失败，未写入。"; rm -f "$rawcfg"; rm -rf "$workdir"; return 1; }
+    rm -f "$rawcfg"
+  else
+    cat > /tmp/xray-config.json <<EOF
 {
   "log": { "loglevel": "warning" },
   "inbounds": [{
@@ -209,6 +272,7 @@ xray_install() { # xray_install <域名> <端口> [trojanx开关 0/1] [trojanx�
   ]
 }
 EOF
+  fi
   validate_json /tmp/xray-config.json || { error "配置校验失败，未写入。"; rm -rf "$workdir"; return 1; }
   trojanx_config_structure_ok /tmp/xray-config.json "$trojanx_on" || { error "trojan-x 结构自检没过（trojan 入站层级/密码/证书路径不对），未写入。"; rm -rf "$workdir"; return 1; }
   if [[ "$DRY_RUN" != "1" ]]; then
@@ -269,7 +333,8 @@ xray_client_config() { # xray_client_config <域名> <端口>
 # ================= trojan-x：Xray 内置 Trojan 入站 =================
 # 与独立 Trojan-GFW（lib/trojan.sh）的区别：不装第二个二进制，Trojan 入站直接长在 Xray 配置里，
 # 证书复用 ${VPS_TOOLS_CERTS}/<域名>.crt/.key（与 Trojan/Hy2 同一套 ACME 流程），入站 tag 固定 trojan-x-in 给将来路由生成预留。
-# sniffing 不加：与现有 VLESS 入站口径一致（模板里就没有 sniffing 段），将来做路由时再统一补。
+# sniffing 不加：与现有 VLESS 入站口径一致（模板里就没有 sniffing 段）；VPNGate 全量接线靠入站兜底
+# 路由规则把整入站流量递给 SOCKS、域名在 SOCKS 远端解析，同样不需要 sniffing。
 
 trojanx_fallback_pick() { # -> 本机 80 有 web 服务在听就输出 127.0.0.1:80，否则空（探测流量回落到本机真站，和老 Trojan 的 remote_addr 口径一致）
   if port_listening 80 tcp; then echo "127.0.0.1:80"; fi
@@ -420,13 +485,13 @@ if raw:
     ibs.append(json.loads(raw))
 cfg["inbounds"] = ibs
 with open(sys.argv[3], "w") as f:
-    json.dump(cfg, f, indent=2, ensure_ascii=False)
-    f.write("\n")
+    json.dump(cfg, f, ensure_ascii=False) # 只产中间结果，最终格式由 xray_json_dump 收口
 PYEOF
   then
     error "重建 Xray 配置失败，原配置没动。"; rm -f "$tmp" "$objf"; return 1
   fi
   rm -f "$objf"
+  xray_json_dump "$tmp" "$tmp" || { error "重建后的 Xray 配置序列化失败，原配置没动。"; rm -f "$tmp"; return 1; }
   validate_json "$tmp" || { error "改完的 Xray 配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
   trojanx_config_structure_ok "$tmp" "$want" || { error "改完的配置结构自检没过（trojan 入站层级/密码/证书路径不对），原配置没动。"; rm -f "$tmp"; return 1; }
   atomic_write "$XRAY_CONFIG" "$tmp"; rm -f "$tmp"
@@ -538,6 +603,122 @@ trojanx_manage_menu() {
       *) echo "无效选项。";;
     esac
   done
+}
+
+# ================= VPNGate 网关接线（第二步）：全量兜底路由 + vpngate-out 出站 =================
+# 总开关 route_all 在 lib/vpngate.sh（state 的 vpngate_route_all），本节只做一件事：
+# 按 vpngate_apply 传进来的 <on|off> <端口> 把接线写进/撤出 Xray 配置——
+# on：加 socks 出站（tag vpngate-out）+ 一条兜底 routing 规则插到现有规则最前面：
+#     inboundTag 命中全部入站、network tcp,udp -> outboundTag vpngate-out，客户端全部流量走网关；
+#     VLESS 入站模板里没 tag，on 时给它补 tag vless-in、off 时摘掉（trojan-x-in 本来就有 tag）。
+#     没有任何指向直连的兜底：SOCKS 递不过去就是连接失败，不回落（用户定案口径）。
+# off：把上面这些按 tag 原样撤掉。接线内容全部以 vpngate-out / vless-in 识别，变换先撤旧再重加，重复 apply 幂等；
+# 没接过线且 mode=off 时一个字节都不动（回归红线）。服务器本机与其他内部出站不经过入站，不受接线影响。
+
+xray_vpngate_transform() { # xray_vpngate_transform <源> <目标> <on|off> <端口>：纯变换（python），失败返回 1
+  local src="$1" dst="$2" mode="$3" port="$4"
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$src" "$dst" "$mode" "$port" "$XRAY_VPNGATE_TAG" "$XRAY_VLESS_TAG" <<'PYEOF' || return 1
+import json, sys
+src, dst, mode, port, tag, vtag = sys.argv[1:7]
+try:
+    cfg = json.load(open(src))
+except Exception:
+    sys.exit(1)
+# 先撤旧接线（幂等：接线内容全部以 tag 识别，撤干净再按当前开关重加）
+cfg["outbounds"] = [o for o in (cfg.get("outbounds") or []) if o.get("tag") != tag]
+routing = cfg.get("routing")
+if isinstance(routing, dict):
+    rest = [r for r in (routing.get("rules") or []) if r.get("outboundTag") != tag]
+    if rest:
+        routing["rules"] = rest
+    else:
+        routing.pop("rules", None)
+    if not routing:
+        cfg.pop("routing", None)
+for ib in (cfg.get("inbounds") or []):
+    if ib.get("protocol") == "vless" and ib.get("tag") == vtag:
+        ib.pop("tag", None)
+if mode == "on":
+    tags = []
+    for ib in (cfg.get("inbounds") or []):
+        if ib.get("protocol") == "vless" and not ib.get("tag"):
+            ib["tag"] = vtag
+        if ib.get("tag"):
+            tags.append(ib["tag"])
+    cfg.setdefault("outbounds", []).append({
+        "protocol": "socks", "tag": tag,
+        "settings": {"servers": [{"address": "127.0.0.1", "port": int(port)}]},
+    })
+    routing = cfg.setdefault("routing", {})
+    catch = {"type": "field", "inboundTag": tags, "network": "tcp,udp", "outboundTag": tag}
+    routing["rules"] = [catch] + (routing.get("rules") or [])
+with open(dst, "w") as f:
+    json.dump(cfg, f, ensure_ascii=False) # 只产中间结果，最终格式由 xray_json_dump 收口
+PYEOF
+  xray_json_dump "$dst" "$dst"
+}
+
+xray_vpngate_structure_ok() { # xray_vpngate_structure_ok <文件> <on|off> <端口>：on 时 vpngate-out 出站唯一且端口对、兜底规则唯一且 inboundTag 覆盖全部入站 tag、network 为 tcp,udp；off 时不许残留接线。python3 不可用时跳过（返回 0）
+  local f="$1" mode="$2" port="$3"
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$f" "$mode" "$port" "$XRAY_VPNGATE_TAG" <<'PYEOF'
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+mode, port, tag = sys.argv[2], int(sys.argv[3]), sys.argv[4]
+obs = [o for o in (cfg.get("outbounds") or []) if o.get("tag") == tag]
+rules = [r for r in ((cfg.get("routing") or {}).get("rules") or []) if r.get("outboundTag") == tag]
+if mode == "on":
+    if len(obs) != 1 or obs[0].get("protocol") != "socks":
+        sys.exit(1)
+    servers = (obs[0].get("settings") or {}).get("servers") or []
+    if not servers or servers[0].get("address") != "127.0.0.1" or servers[0].get("port") != port:
+        sys.exit(1)
+    if len(rules) != 1:
+        sys.exit(1)
+    r = rules[0]
+    if r.get("network") != "tcp,udp":
+        sys.exit(1)
+    want = {ib.get("tag") for ib in (cfg.get("inbounds") or []) if ib.get("tag")}
+    if set(r.get("inboundTag") or []) != want or not want:
+        sys.exit(1)
+else:
+    if obs or rules:
+        sys.exit(1)
+sys.exit(0)
+PYEOF
+}
+
+xray_vpngate_apply() { # xray_vpngate_apply <on|off> <端口>（由 lib/vpngate.sh 的 vpngate_apply 调用）：变换 -> 校验 -> 结构自检 -> 备份 -> 原子写 -> 在跑才重启；没接过线且 mode=off 时直接返回、不动文件
+  local mode="$1" port="$2" tmp bak
+  if [[ "$DRY_RUN" = "1" ]]; then
+    info "[干跑] Xray 接线：mode=$mode，SOCKS 127.0.0.1:$port（route_all 全量）；备份 $XRAY_CONFIG 后写入接线、校验通过才重启 xray"
+    return 0
+  fi
+  [[ -f "$XRAY_CONFIG" ]] || { error "没找到 $XRAY_CONFIG，Xray 可能还没安装。"; return 1; }
+  command -v python3 >/dev/null 2>&1 || { error "改 Xray 配置需要 python3，未找到，已中止（配置没动）。"; return 1; }
+  if [[ "$mode" != "on" ]] && ! grep -q "\"$XRAY_VPNGATE_TAG\"" "$XRAY_CONFIG"; then
+    info "Xray 未接 VPNGate 线，无需变更。"; return 0
+  fi
+  tmp="$(mktemp --suffix=.json)" # 必须带 .json 后缀：xray run -test 靠扩展名判格式，无后缀临时文件必失败（cc2 真机实证）
+  xray_vpngate_transform "$XRAY_CONFIG" "$tmp" "$mode" "$port" || { error "生成接线后的 Xray 配置失败，原配置没动。"; rm -f "$tmp"; return 1; }
+  if cmp -s "$tmp" "$XRAY_CONFIG"; then info "Xray 配置已是最新接线状态，未改动。"; rm -f "$tmp"; return 0; fi
+  validate_json "$tmp" || { error "接线后的 Xray 配置校验没过，原配置没动。"; rm -f "$tmp"; return 1; }
+  xray_vpngate_structure_ok "$tmp" "$mode" "$port" || { error "接线后的 Xray 配置结构自检没过（vpngate-out 出站/兜底规则不对），原配置没动。"; rm -f "$tmp"; return 1; }
+  if [[ -x "$XRAY_BIN" ]] && ! "$XRAY_BIN" run -test -config "$tmp" >/dev/null 2>&1; then
+    error "Xray 原生校验（run -test）没过，原配置没动。"; rm -f "$tmp"; return 1
+  fi
+  bak="$(backup_file "$XRAY_CONFIG" "xray-vpngate")"; [[ -n "$bak" ]] && info "改 Xray 接线前已备份原配置：$bak"
+  atomic_write "$XRAY_CONFIG" "$tmp"; rm -f "$tmp"
+  if xray_running; then
+    if systemctl restart xray.service 2>/dev/null; then info "Xray 已重启，VPNGate 接线生效。"
+    else error "Xray 重启失败：配置已写入但可能没生效，请查 systemctl status xray.service。"; return 1; fi
+  else
+    info "Xray 配置已更新（服务未运行，下次启动生效）。"
+  fi
 }
 
 # WARP 联动：Xray 原生出站路由，指定域名走 WARP（见 warp.sh 的 warp_xray_link）
