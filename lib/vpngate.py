@@ -15,8 +15,8 @@
 #   3. SOCKS5 只绑 127.0.0.1，不开放任何其他入站网络面。
 #   4. 日志只写本机文件；对外联系只有 VPNGate API 与 ip-api（查公开节点 IP
 #      的类型，只发节点 IP、不发本机任何信息）这两个功能必需项；配置了
-#      Scamalytics Key 时再加第三个：Scamalytics 欺诈分 API（只走 HTTPS
-#      验签、只发候选节点 IP；Key 只从数据目录 scamalytics.key 热读，
+#      proxycheck Key 时再加第三个：proxycheck.io 风险分 API（只走 HTTPS
+#      验签、只发候选节点 IP；Key 只从数据目录 proxycheck.key 热读，
 #      绝不进日志/status/控制台）。
 #
 # 设置/状态文件（第二步控制台、脚本菜单共用同一套格式，改这里必须同步）：
@@ -40,9 +40,9 @@
 #       当前节点已掉出候选池（隧道还活着）时强制补入一行标 current
 #       （不受每国/总量上限挤出），属性取连接时保存的节点元数据，
 #       没测过的值（延迟/丢包/清洁度）置 null、前端显「—」；
-#       ext_fraud/ext_clean 仅在配置了 Scamalytics Key 时出现（欺诈分
-#       0-100 与其清洁分 = 100 - fraud，查不到/失败为 null），未配置时
-#       条目不带这两个键（与未接 Scamalytics 前逐字节一致）,
+#       ext_fraud/ext_clean 仅在配置了 proxycheck Key 时出现（风险分
+#       0-100 与其清洁分 = 100 - risk，查不到/失败为 null），未配置时
+#       条目不带这两个键（与未接 proxycheck 前逐字节一致）,
 #     "last_switch_at": 秒}
 #   refresh.request：控制台 -> 守护进程的一次性信号文件（空文件），出现在
 #     数据目录即触发一次手动刷新（走定时刷新同一条路径），处理完删除。
@@ -53,12 +53,12 @@
 #     名单、国家偏好变更或手动切换失败回落后驻留自动解除。
 #   bad_nodes.json：隧道级假活坏名单 {ip: {"ts": 秒, "reason": str}}，
 #     冷却 30 分钟，冷却期内不进候选池，到期自动释放。
-#   scamalytics.key：Scamalytics 凭据（0600，两行纯文本：第 1 行用户名、
-#     第 2 行 API Key），管理菜单写入，守护进程每轮刷新热读；文件缺失/
-#     不完整 = 功能关闭。绝不进 state/settings.json/仓库。
-#   scamalytics_cache.json：欺诈分缓存 {ip: {"fraud_score": int,
-#     "risk": str, "checked_at": 秒}}，TTL 7 天；每轮刷新新查上限 10 个
-#     IP（免费档 5000/月，宁慢勿爆）。
+#   proxycheck.key：proxycheck.io 凭据（0600，单行纯文本：只有 API
+#     Key），网页控制台写入，守护进程每轮刷新热读；文件缺失/为空 =
+#     功能关闭。绝不进 state/settings.json/仓库。
+#   proxycheck_cache.json：风险分缓存 {ip: {"fraud_score": int,
+#     "checked_at": 秒}}，TTL 7 天；每轮刷新新查上限 10 个 IP
+#     （免费档每天 1000 次，宁慢勿爆）。
 import base64
 import json
 import os
@@ -103,16 +103,16 @@ TCP_PROBE_TIMEOUT = 2            # TCP 回退单次连接超时（秒）
 BAD_NODE_COOLDOWN = 1800         # 隧道级假活坏名单冷却（秒，30 分钟）
 RANK_PER_COUNTRY = 20            # 榜单每国上限（防 status 膨胀）
 RANK_TOTAL = 100                 # 榜单总量上限
-# --- Scamalytics 外部欺诈分（可选，配了 Key 才开；口径见文件头） ---
-# 端点格式按官方实现指南 v3.1.3：GET https://api11.scamalytics.com/v3/
-# <username>?key=<key>&ip=<ip>（美国节点；欧洲账号把域名换 api12），
-# 响应 JSON 的 scamalytics 子对象含 scamalytics_score（int 0-100）与
-# scamalytics_risk。部署时须用真 Key 实测一次响应格式，不符以真响应为准。
-SCAMALYTICS_API_BASE = "https://api11.scamalytics.com/v3/"
-SCAMALYTICS_CACHE_TTL = 7 * 24 * 3600  # 欺诈分缓存 7 天
-SCAMALYTICS_MAX_NEW_PER_REFRESH = 10   # 每轮刷新新查上限（防爆免费配额）
-SCAMALYTICS_TIMEOUT = 5                # 单查超时（秒，短超时 fail-open）
-SCAMALYTICS_FRAUD_FILTER = 50          # 新鲜外部分 fraud >= 此值按高风险过滤
+# --- proxycheck.io 外部风险分（可选，配了 Key 才开；口径见文件头） ---
+# 端点格式按 proxycheck.io v2：GET https://proxycheck.io/v2/<ip>
+# ?key=<key>&risk=1，响应 JSON 以 IP 为键：{"status": "ok",
+# "<ip>": {"risk": 66, ...}}，risk 为 0-100 整数（偏重近期攻击记录）；
+# ext_fraud 取 risk、ext_clean = 100 - risk。
+PROXYCHECK_API_BASE = "https://proxycheck.io/v2/"
+PROXYCHECK_CACHE_TTL = 7 * 24 * 3600  # 风险分缓存 7 天
+PROXYCHECK_MAX_NEW_PER_REFRESH = 10   # 每轮刷新新查上限（防爆配额；免费档每天 1000 次）
+PROXYCHECK_TIMEOUT = 5                # 单查超时（秒，短超时 fail-open）
+PROXYCHECK_FRAUD_FILTER = 50          # 新鲜外部分 risk >= 此值按高风险过滤
 
 BASE_DIR = os.environ.get("VPNGATE_DIR", "/opt/vps-tools/vpngate")
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
@@ -124,8 +124,8 @@ LOG_PATH = os.path.join(BASE_DIR, "vpngate.log")
 REFRESH_REQUEST_PATH = os.path.join(BASE_DIR, "refresh.request")
 SWITCH_REQUEST_PATH = os.path.join(BASE_DIR, "switch.request")
 BAD_NODES_PATH = os.path.join(BASE_DIR, "bad_nodes.json")
-SCAMALYTICS_KEY_PATH = os.path.join(BASE_DIR, "scamalytics.key")
-SCAMALYTICS_CACHE_PATH = os.path.join(BASE_DIR, "scamalytics_cache.json")
+PROXYCHECK_KEY_PATH = os.path.join(BASE_DIR, "proxycheck.key")
+PROXYCHECK_CACHE_PATH = os.path.join(BASE_DIR, "proxycheck_cache.json")
 
 _log_lock = threading.Lock()
 
@@ -493,7 +493,7 @@ def pool_ranking(pool, types, current_ip=None, pref_country="",
     score, speed, clean, tier, latency_ms, loss_pct}，当前出口节点带
     current=True。score/speed 是 VPNGate 官方分/官方标称带宽（bps，
     非本地实测）；latency_ms/loss_pct 是本地实测。节点带 ext_fraud 键
-    时（= 已接 Scamalytics）条目再加 ext_fraud/ext_clean 两键；未接时
+    时（= 已接 proxycheck）条目再加 ext_fraud/ext_clean 两键；未接时
     不加（关闭态零变化）。外部分只作过滤与展示，不进排序键。条目格式
     改这里必须同步控制台（lib/vpngate_console.py 总览节点池卡）。
     current_node（隧道对象上的当前节点 dict）给出且其 IP 不在榜内时
@@ -580,79 +580,65 @@ def is_bad_node(bad, ip, now=None):
     return now - ent["ts"] < BAD_NODE_COOLDOWN
 
 
-# --- Scamalytics 外部欺诈分（可选增强；无 Key 整体关闭、行为零变化） ---
-def load_scamalytics_credentials(path=None):
-    """热读 scamalytics.key -> (username, key)；文件缺失/行数不足/有空行
-    一律返回 None（功能关闭）。文件格式：两行纯文本，第 1 行用户名、
-    第 2 行 API Key（0600，管理菜单写入）。凭据绝不进日志——本函数与
-    调用方都不打印返回值。"""
-    path = SCAMALYTICS_KEY_PATH if path is None else path
+# --- proxycheck.io 外部风险分（可选增强；无 Key 整体关闭、行为零变化） ---
+def load_proxycheck_key(path=None):
+    """热读 proxycheck.key -> Key 字符串；文件缺失/为空一律返回 None
+    （功能关闭）。文件格式：单行纯文本，只有 API Key（0600，网页控制台
+    或脚本侧写入）。Key 绝不进日志——本函数与调用方都不打印返回值。"""
+    path = PROXYCHECK_KEY_PATH if path is None else path
     try:
         with open(path, encoding="utf-8") as f:
             lines = [ln.strip() for ln in f.read().splitlines()]
     except OSError:
         return None
     lines = [ln for ln in lines if ln]
-    if len(lines) < 2:
+    if not lines:
         return None
-    return (lines[0], lines[1])
+    return lines[0]
 
 
-def scamalytics_parse(data):
-    """解析 v3 响应 JSON -> {"fraud_score": int, "risk": str}；格式不符/
-    status 非 ok/分数越界一律 None（fail-open 的一半：查不到当没查）。
-    主路径按官方指南：data["scamalytics"]["scamalytics_score"/"_risk"]；
-    兼容顶层扁平 {"score": "6", "risk": "low"} 形状与字符串分数。"""
+def proxycheck_parse(data, ip):
+    """解析 v2 响应 JSON -> {"fraud_score": int}；格式不符/status 非 ok/
+    risk 缺失/非整数/越界一律 None（fail-open 的一半：查不到当没查）。
+    响应以 IP 为键：data["<ip>"]["risk"]（0-100 整数）；同时容忍
+    risk_score 字段（有 risk 优先取 risk）。"""
     if not isinstance(data, dict):
         return None
-    sub = data.get("scamalytics")
-    score = risk = None
-    if isinstance(sub, dict):
-        st = sub.get("status")
-        if st is not None and st != "ok":
-            return None
-        score = sub.get("scamalytics_score")
-        risk = sub.get("scamalytics_risk")
+    if data.get("status") != "ok":
+        return None
+    ent = data.get(ip)
+    if not isinstance(ent, dict):
+        return None
+    score = ent.get("risk")
     if score is None:
-        score = data.get("score")
-        risk = data.get("risk", risk)
-    if isinstance(score, bool):
+        score = ent.get("risk_score")
+    if isinstance(score, bool) or not isinstance(score, int):
         return None
-    if isinstance(score, str):
-        score = score.strip()
-        if not score.isdigit():
-            return None
-        score = int(score)
-    if not isinstance(score, (int, float)):
-        return None
-    score = int(score)
     if not 0 <= score <= 100:
         return None
-    return {"fraud_score": score,
-            "risk": risk if isinstance(risk, str) else ""}
+    return {"fraud_score": score}
 
 
-def scamalytics_query(ip, creds, timeout=None):
-    """查一个 IP 的欺诈分（HTTPS 验签、短超时）；任何失败返回 None，
+def proxycheck_query(ip, key, timeout=None):
+    """查一个 IP 的风险分（HTTPS 验签、短超时）；任何失败返回 None，
     绝不抛异常、绝不阻塞太久（fail-open）。URL 含 Key，绝不写日志。"""
-    timeout = SCAMALYTICS_TIMEOUT if timeout is None else timeout
-    username, key = creds
-    url = (SCAMALYTICS_API_BASE
-           + urllib.parse.quote(username, safe="")
-           + "?" + urllib.parse.urlencode({"key": key, "ip": ip}))
+    timeout = PROXYCHECK_TIMEOUT if timeout is None else timeout
+    url = (PROXYCHECK_API_BASE
+           + urllib.parse.quote(ip, safe="")
+           + "?" + urllib.parse.urlencode({"key": key, "risk": 1}))
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "vps-tools"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except Exception:
         return None
-    return scamalytics_parse(data)
+    return proxycheck_parse(data, ip)
 
 
-def load_scamalytics_cache(path=None):
-    """读欺诈分缓存 -> {ip: {"fraud_score","risk","checked_at"}}；
+def load_proxycheck_cache(path=None):
+    """读风险分缓存 -> {ip: {"fraud_score","checked_at"}}；
     文件缺失/损坏/条目非法一律丢弃对应条目，绝不抛异常。"""
-    path = SCAMALYTICS_CACHE_PATH if path is None else path
+    path = PROXYCHECK_CACHE_PATH if path is None else path
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -667,13 +653,12 @@ def load_scamalytics_cache(path=None):
                 and not isinstance(ent.get("fraud_score"), bool)
                 and isinstance(ent.get("checked_at"), (int, float))):
             out[ip] = {"fraud_score": ent["fraud_score"],
-                       "risk": str(ent.get("risk", "")),
                        "checked_at": ent["checked_at"]}
     return out
 
 
-def save_scamalytics_cache(cache, path=None):
-    path = SCAMALYTICS_CACHE_PATH if path is None else path
+def save_proxycheck_cache(cache, path=None):
+    path = PROXYCHECK_CACHE_PATH if path is None else path
     tmp = path + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -683,23 +668,23 @@ def save_scamalytics_cache(cache, path=None):
         pass
 
 
-def enrich_scamalytics(nodes, creds, cache, now=None, query_fn=None,
-                       cache_path=None):
-    """给榜单候选补查外部欺诈分，把 ext_fraud/ext_clean 写回节点 dict。
+def enrich_proxycheck(nodes, key, cache, now=None, query_fn=None,
+                      cache_path=None):
+    """给榜单候选补查外部风险分，把 ext_fraud/ext_clean 写回节点 dict。
     缓存新鲜（< TTL）的直接用、不耗配额；过期/未查的才真查，每轮新查
-    上限 SCAMALYTICS_MAX_NEW_PER_REFRESH（按尝试计，宁慢勿爆）；查询
+    上限 PROXYCHECK_MAX_NEW_PER_REFRESH（按尝试计，宁慢勿爆）；查询
     失败/超预算一律置 null（fail-open，不阻塞刷新与选路）。有新结果时
     落盘缓存。返回本轮新查次数。"""
     now = time.time() if now is None else now
-    qf = scamalytics_query if query_fn is None else query_fn
-    budget = SCAMALYTICS_MAX_NEW_PER_REFRESH
+    qf = proxycheck_query if query_fn is None else query_fn
+    budget = PROXYCHECK_MAX_NEW_PER_REFRESH
     queried = 0
     dirty = False
     for n in nodes:
         ip = n.get("ip", "")
         ent = (cache or {}).get(ip)
         if (isinstance(ent, dict)
-                and now - ent.get("checked_at", 0) < SCAMALYTICS_CACHE_TTL):
+                and now - ent.get("checked_at", 0) < PROXYCHECK_CACHE_TTL):
             n["ext_fraud"] = ent["fraud_score"]
             n["ext_clean"] = 100 - ent["fraud_score"]
             continue
@@ -707,10 +692,10 @@ def enrich_scamalytics(nodes, creds, cache, now=None, query_fn=None,
         if budget > 0:
             budget -= 1
             queried += 1
-            res = qf(ip, creds)
+            res = qf(ip, key)
         if res is not None:
             cache[ip] = {"fraud_score": res["fraud_score"],
-                         "risk": res.get("risk", ""), "checked_at": now}
+                         "checked_at": now}
             dirty = True
             n["ext_fraud"] = res["fraud_score"]
             n["ext_clean"] = 100 - res["fraud_score"]
@@ -718,17 +703,17 @@ def enrich_scamalytics(nodes, creds, cache, now=None, query_fn=None,
             n["ext_fraud"] = None
             n["ext_clean"] = None
     if dirty:
-        save_scamalytics_cache(cache, cache_path)
+        save_proxycheck_cache(cache, cache_path)
     return queried
 
 
 def ext_fraud_blocked(node):
-    """节点是否因新鲜外部欺诈分被过滤：ext_fraud >= 阈值（与本地清洁度
+    """节点是否因新鲜外部风险分被过滤：ext_fraud >= 阈值（与本地清洁度
     高风险档同等对待）。ext 分缺失/为 null（没配 Key、没查到、查询
     失败）一律不拦——fail-open。"""
     f = (node or {}).get("ext_fraud")
     return (isinstance(f, int) and not isinstance(f, bool)
-            and f >= SCAMALYTICS_FRAUD_FILTER)
+            and f >= PROXYCHECK_FRAUD_FILTER)
 
 
 def load_type_cache(path=TYPE_CACHE_PATH):
@@ -1253,7 +1238,7 @@ class Gateway:
         self.pool = []       # 全部国家探活通过的候选（榜单与选路的共同来源）
         self.candidates = []  # 偏好国家内的候选（pool 的子集，按延迟序）
         self.bad = load_bad_nodes(BAD_NODES_PATH)
-        self.scam_cache = load_scamalytics_cache(SCAMALYTICS_CACHE_PATH)
+        self.pc_cache = load_proxycheck_cache(PROXYCHECK_CACHE_PATH)
         self.exit_info = None
         self.manual_ip = None  # 手动切换指定的驻留节点 IP（None = 自动选择）
         self.last_refresh = 0.0
@@ -1301,22 +1286,22 @@ class Gateway:
                 continue
             pool.append(n)
         self.pool = probe_latencies(pool)
-        # Scamalytics 外部欺诈分（配了 Key 才走这一段）：给探活通过的
-        # 候选补查 ext 分（缓存优先、每轮新查有上限、失败 fail-open），
-        # 新鲜 fraud >= 阈值按高风险过滤（与本地高风险档同等对待）；
+        # proxycheck.io 外部风险分（配了 Key 才走这一段）：给探活通过
+        # 的候选补查 ext 分（缓存优先、每轮新查有上限、失败 fail-open），
+        # 新鲜 risk >= 阈值按高风险过滤（与本地高风险档同等对待）；
         # 外部分不进排序键。没配 Key 时整段跳过，并剥掉节点上可能残留
         # 的 ext 键，保证关闭态与未接前逐字节一致。
-        creds = load_scamalytics_credentials()
-        if creds:
-            nq = enrich_scamalytics(self.pool, creds, self.scam_cache)
+        key = load_proxycheck_key()
+        if key:
+            nq = enrich_proxycheck(self.pool, key, self.pc_cache)
             kept = [n for n in self.pool if not ext_fraud_blocked(n)]
             if len(kept) != len(self.pool):
-                log("Scamalytics 欺诈分过滤：剔除 %d 个（fraud >= %d）"
-                    % (len(self.pool) - len(kept), SCAMALYTICS_FRAUD_FILTER))
+                log("proxycheck.io 风险分过滤：剔除 %d 个（risk >= %d）"
+                    % (len(self.pool) - len(kept), PROXYCHECK_FRAUD_FILTER))
                 self.pool = kept
             if nq:
-                log("Scamalytics 本轮新查 %d 个 IP（每轮上限 %d）"
-                    % (nq, SCAMALYTICS_MAX_NEW_PER_REFRESH))
+                log("proxycheck.io 本轮新查 %d 个 IP（每轮上限 %d）"
+                    % (nq, PROXYCHECK_MAX_NEW_PER_REFRESH))
         else:
             for n in self.pool:
                 n.pop("ext_fraud", None)

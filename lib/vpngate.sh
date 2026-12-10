@@ -254,7 +254,7 @@ vpngate_route_all_toggle() { # 拨动总开关（函数保留：运行期操作�
 # 控制台是单文件 Python 标准库服务，只绑 127.0.0.1:17930，对外靠子域名反代（部署环节处理）。
 # 它只读写 VPNGATE_HOME 下的数据文件，状态类写操作一律回调本文件的既有入口
 # （vpngate_route_all_set / vpngate_set_country / vpngate_set_enabled），不在此另开写路径；
-# 唯一例外是凭据文件 scamalytics.key：控制台直接写、与 vpngate_set_scamalytics 同格式同文件。
+# 唯一例外是凭据文件 proxycheck.key：控制台直接写、与 vpngate_set_proxycheck 同格式同文件。
 VPNGATE_CONSOLE_SERVICE="vpngate-console"
 VPNGATE_CONSOLE_UNIT="/etc/systemd/system/${VPNGATE_CONSOLE_SERVICE}.service"
 VPNGATE_CONSOLE_DEFAULT_PORT="17930"
@@ -306,15 +306,14 @@ vpngate_console_status_view() {
   echo "控制台：已安装：$(vpngate_console_installed && echo 是 || echo 否)  运行：$(vpngate_console_running && echo 运行中 || echo 未运行)  地址：http://127.0.0.1:$(vpngate_console_port)（只绑回环）"
 }
 
-vpngate_set_scamalytics() { # 脚本侧写入口（与网页控制台共写同一份 scamalytics.key，格式一致）：把 Scamalytics 用户名/Key 写进数据目录 scamalytics.key（两行纯文本、0600）；Key 用静默读入不回显、不进 state/settings.json、不进仓库；守护进程每轮刷新热读此文件，无文件/删文件 = 功能关闭。日常填 Key 走网页控制台，本函数保留作部署/应急入口，不再挂管理菜单
-  local user key
-  read -rp "Scamalytics 用户名： " user
-  read -rsp "Scamalytics API Key（输入不回显）： " key; echo
-  if [[ -z "$user" || -z "$key" ]]; then error "用户名和 Key 都不能为空，未写入。"; return 1; fi
+vpngate_set_proxycheck() { # 脚本侧写入口（与网页控制台共写同一份 proxycheck.key，格式一致）：把 proxycheck.io API Key 写进数据目录 proxycheck.key（单行纯文本、0600）；Key 用静默读入不回显、不进 state/settings.json、不进仓库；守护进程每轮刷新热读此文件，无文件/删文件 = 功能关闭。日常填 Key 走网页控制台，本函数保留作部署/应急入口，不再挂管理菜单
+  local key
+  read -rsp "proxycheck.io API Key（输入不回显）： " key; echo
+  if [[ -z "$key" ]]; then error "Key 不能为空，未写入。"; return 1; fi
   mkdir -p "$VPNGATE_HOME"
-  printf '%s\n%s\n' "$user" "$key" > "${VPNGATE_HOME}/scamalytics.key"
-  chmod 600 "${VPNGATE_HOME}/scamalytics.key"
-  echo "已写入 ${VPNGATE_HOME}/scamalytics.key（权限 600）。守护进程下轮刷新起生效：榜单候选补查欺诈分（缓存 7 天、每轮新查上限 10），fraud >= 50 的节点按高风险过滤；删除该文件即关闭。"
+  printf '%s\n' "$key" > "${VPNGATE_HOME}/proxycheck.key"
+  chmod 600 "${VPNGATE_HOME}/proxycheck.key"
+  echo "已写入 ${VPNGATE_HOME}/proxycheck.key（权限 600）。守护进程下轮刷新起生效：榜单候选补查风险分（缓存 7 天、每轮新查上限 10），risk >= 50 的节点按高风险过滤；删除该文件即关闭。"
 }
 
 vpngate_manage_menu() {
@@ -326,7 +325,7 @@ vpngate_manage_menu() {
   while true; do
     clear 2>/dev/null || true
     echo "== 管理 VPNGate 网关 =="; echo "运行：$(vpngate_running && echo 运行中 || echo 未运行)  国家：$(vpngate_setting country | sed 's/^$/不限/')  SOCKS：127.0.0.1:$(vpngate_setting port)  全部流量走住宅出口：$([[ "$(vpngate_route_all)" = "1" ]] && echo 开 || echo 关)  控制台：$(vpngate_console_installed && echo "已装 127.0.0.1:$(vpngate_console_port)" || echo 未装)"
-    echo "（命令行只做部署：安装/卸载/服务/状态；运行期操作——总开关、出口国家、网关启停、Scamalytics 填 Key——请用网页控制台）"
+    echo "（命令行只做部署：安装/卸载/服务/状态；运行期操作——总开关、出口国家、网关启停、proxycheck 填 Key——请用网页控制台）"
     echo "1) 查看状态"
     echo "2) 启动"
     echo "3) 停止"

@@ -9,8 +9,8 @@
 #   1. 只读写数据目录（VPNGATE_DIR，默认 /opt/vps-tools/vpngate）下的
 #      status.json（只读）、settings.json（只读展示，写走脚本侧）、
 #      vpngate.log / events.log（只读展示）、console-auth.json（本文件管）、
-#      console-security.log（只追加，不上屏）、scamalytics.key（凭据文件，
-#      本文件与脚本侧 vpngate_set_scamalytics 共同管，格式完全一致）。
+#      console-security.log（只追加，不上屏）、proxycheck.key（凭据文件，
+#      本文件与脚本侧 vpngate_set_proxycheck 共同管，格式完全一致）。
 #   2. 一切写操作只许经脚本侧既有入口（subprocess 调 lib 函数）：
 #      总开关 -> vpngate_route_all_set（唯一入口，不许直改 route_all 键）；
 #      国家 -> vpngate_set_country；启停 -> vpngate_set_enabled
@@ -20,12 +20,12 @@
 #      （它主循环每 tick 检查、处理后删除），不是 settings/state 的
 #      状态键，不走脚本侧投影链。switch 的目标 IP 受理前必须校验在
 #      当前 pool_ranking 里（守护进程侧只认候选池，双保险）。
-#      例外二：Scamalytics 凭据写 scamalytics.key——那是凭据文件、不是
+#      例外二：proxycheck 凭据写 proxycheck.key——那是凭据文件、不是
 #      settings/state 状态键，文件本身是唯一事实源（守护进程每轮热读）；
-#      网页表单与脚本侧 vpngate_set_scamalytics 是同一文件的两个写入口，
-#      格式必须完全一致（两行纯文本：用户名 / API Key，0600）。Key 永不
-#      回显、不进日志、不进任何响应体与 events；页面只显已设置/未设置、
-#      用户名首尾掩码与设置时间。
+#      网页表单与脚本侧 vpngate_set_proxycheck 是同一文件的两个写入口，
+#      格式必须完全一致（单行纯文本：只有 API Key，0600）。Key 永不
+#      回显、不进日志、不进任何响应体与 events；页面只显已设置/未设置
+#      与设置时间。
 #   3. 只绑 127.0.0.1，对外靠任意域名 + nginx 反代（部署环节处理），
 #      SOCKS 口与守护进程不经本面板暴露。控制台与域名无关：页面链接、
 #      表单与跳转全用相对路径，从不拼绝对 URL、Cookie 不绑 Domain；
@@ -68,7 +68,7 @@ DAEMON_LOG_PATH = os.path.join(DATA_DIR, "vpngate.log")
 EVENTS_PATH = os.path.join(DATA_DIR, "events.log")
 AUTH_PATH = os.path.join(DATA_DIR, "console-auth.json")
 SECURITY_LOG_PATH = os.path.join(DATA_DIR, "console-security.log")
-SCAMALYTICS_KEY_PATH = os.path.join(DATA_DIR, "scamalytics.key")
+PROXYCHECK_KEY_PATH = os.path.join(DATA_DIR, "proxycheck.key")
 
 USERNAME = "allen314"
 INITIAL_PASSWORD = "allen314"
@@ -187,7 +187,7 @@ def fmt_latency(lat, loss):
 
 
 def fmt_ext_clean(v):
-    """Scamalytics 权威清洁分（ext_clean = 100 - 欺诈分）展示：整数原样，
+    """proxycheck.io 权威清洁分（ext_clean = 100 - 风险分）展示：整数原样，
     缺失/null（未配 Key、未查到、老守护进程无此字段）显「—」。"""
     if not isinstance(v, int) or isinstance(v, bool):
         return "—"
@@ -426,59 +426,40 @@ def request_switch_node(ip):
         return False
 
 
-# --- Scamalytics 凭据（scamalytics.key：网页填 Key 的落点） ---
-def mask_username(u):
-    """用户名首尾掩码：头尾各露 2 字（短名酌减），中间 ***。
-    只用于页面展示，用户名全文与 Key 永不回显。"""
-    u = (u or "").strip()
-    if not u:
-        return ""
-    if len(u) <= 2:
-        return u[0] + "***"
-    if len(u) <= 4:
-        return u[0] + "***" + u[-1]
-    return u[:2] + "***" + u[-2:]
-
-
-def scamalytics_state():
-    """凭据状态：stat 文件存在性与 mtime（设置时间），另只读第一行用户名
-    做掩码展示（Key 所在第二行永不读、永不回显）。未设置返回 None。"""
+# --- proxycheck.io 凭据（proxycheck.key：网页填 Key 的落点） ---
+def proxycheck_state():
+    """凭据状态：只看文件存在性与 mtime（设置时间）；文件内容（Key）
+    永不读、永不回显。未设置返回 None。"""
     try:
-        st = os.stat(SCAMALYTICS_KEY_PATH)
+        st = os.stat(PROXYCHECK_KEY_PATH)
     except OSError:
         return None
     if st.st_size <= 0:
         return None
-    masked = ""
-    try:
-        with open(SCAMALYTICS_KEY_PATH, encoding="utf-8") as f:
-            masked = mask_username(f.readline())
-    except OSError:
-        pass
-    return {"masked_user": masked, "mtime": st.st_mtime}
+    return {"mtime": st.st_mtime}
 
 
-def save_scamalytics_key(user, key):
-    """写 scamalytics.key：与脚本侧 vpngate_set_scamalytics 完全一致的
-    格式（两行纯文本 + 末尾换行）原子写（临时文件 0600 建、replace 落位、
-    再 chmod 0600 兜底）。入参须已通过非空/无换行校验。"""
+def save_proxycheck_key(key):
+    """写 proxycheck.key：与脚本侧 vpngate_set_proxycheck 完全一致的
+    格式（单行纯文本 + 末尾换行）原子写（临时文件 0600 建、replace
+    落位、再 chmod 0600 兜底）。入参须已通过非空/无换行校验。"""
     os.makedirs(DATA_DIR, exist_ok=True)
-    tmp = SCAMALYTICS_KEY_PATH + ".tmp"
+    tmp = PROXYCHECK_KEY_PATH + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("%s\n%s\n" % (user, key))
-    os.replace(tmp, SCAMALYTICS_KEY_PATH)
+        f.write("%s\n" % key)
+    os.replace(tmp, PROXYCHECK_KEY_PATH)
     try:
-        os.chmod(SCAMALYTICS_KEY_PATH, 0o600)
+        os.chmod(PROXYCHECK_KEY_PATH, 0o600)
     except OSError:
         pass
     return True
 
 
-def clear_scamalytics_key():
-    """删 scamalytics.key（功能回到休眠）；本来就没有也算成功。"""
+def clear_proxycheck_key():
+    """删 proxycheck.key（功能回到休眠）；本来就没有也算成功。"""
     try:
-        os.unlink(SCAMALYTICS_KEY_PATH)
+        os.unlink(PROXYCHECK_KEY_PATH)
     except FileNotFoundError:
         pass
     except OSError:
@@ -908,7 +889,7 @@ style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新<
             ext_v = fmt_ext_clean(e.get("ext_clean"))
             ext_html = ("—" if ext_v == "—" else
                         '<span class="mono">%s</span> '
-                        '<span class="mut small">Scamalytics</span>' % ext_v)
+                        '<span class="mut small">proxycheck.io</span>' % ext_v)
             lat = e.get("latency_ms")
             lat_txt = ("%d ms" % round(lat) if isinstance(lat, (int, float))
                        and not isinstance(lat, bool) else "—")
@@ -1101,60 +1082,54 @@ def control_body(settings, status):
                 % (' selected' if cur_country == "" else ""))
     ra = settings["route_all"]
     en = settings["enabled"]
-    scam = scamalytics_state()
-    if scam:
-        # 设置时间走 epoch 下发（data-ts）+ 前端浏览器时区渲染；本行
-        # 因此改为拼 HTML（用户名单独 esc，不再整行 esc 后塞字符串）。
-        scam_status = ('已设置（用户名 %s · 设置于 '
-                       '<span data-ts="%d">—</span>）'
-                       % (esc(scam["masked_user"] or "—"),
-                          int(scam["mtime"])))
-        scam_clear = ('<button class="btn lv2" id="scam-clear" '
-                      'type="button">清除</button>')
+    pc = proxycheck_state()
+    if pc:
+        # 设置时间走 epoch 下发（data-ts）+ 前端浏览器时区渲染。
+        pc_status = ('已设置（设置于 '
+                     '<span data-ts="%d">—</span>）' % int(pc["mtime"]))
+        pc_clear = ('<button class="btn lv2" id="pc-clear" '
+                    'type="button">清除</button>')
     else:
-        scam_status = "未设置"
-        scam_clear = ""
-    scam_card = """
-<div class="card"><h2>Scamalytics 外部欺诈分</h2>
+        pc_status = "未设置"
+        pc_clear = ""
+    pc_card = """
+<div class="card"><h2>proxycheck.io 外部风险分</h2>
 <div class="rowline"><span class="sec">状态</span><span>%s</span></div>
-<div class="fld"><label for="scam-user">用户名</label>
-<input type="text" id="scam-user" autocomplete="off"></div>
-<div class="fld"><label for="scam-key">API Key</label>
+<div class="fld"><label for="pc-key">API Key</label>
 <div style="display:flex;gap:8px;align-items:flex-start">
-<input type="password" id="scam-key" autocomplete="off" style="flex:1">
-<button class="btn lv3" id="scam-toggle" type="button" style="height:44px">显示</button></div></div>
+<input type="password" id="pc-key" autocomplete="off" style="flex:1">
+<button class="btn lv3" id="pc-toggle" type="button" style="height:44px">显示</button></div></div>
 <div style="display:flex;gap:8px;align-items:center">
-<button class="btn" id="scam-save" type="button">保存</button>%s</div>
-<div class="ferr" id="scam-err"></div>
-<p class="sec" style="margin:8px 0 0">凭据只写进服务器数据目录的 scamalytics.key（0600），
+<button class="btn" id="pc-save" type="button">保存</button>%s</div>
+<div class="ferr" id="pc-err"></div>
+<p class="sec" style="margin:8px 0 0">凭据只写进服务器数据目录的 proxycheck.key（0600），
 与脚本侧写的是同一个文件；守护进程每轮刷新热读，保存后下一轮自动生效、无需重启。
-清除后外部欺诈分功能回到休眠（本地清洁度与排名不受影响）。</p></div>
+清除后外部风险分功能回到休眠（本地清洁度与排名不受影响）。</p></div>
 <script>
-var scamToggle=document.getElementById('scam-toggle');
-if(scamToggle){scamToggle.addEventListener('click',function(){
-var k=document.getElementById('scam-key');
+var pcToggle=document.getElementById('pc-toggle');
+if(pcToggle){pcToggle.addEventListener('click',function(){
+var k=document.getElementById('pc-key');
 var show=k.type==='password'; k.type=show?'text':'password';
-scamToggle.textContent=show?'隐藏':'显示';});}
-var scamSave=document.getElementById('scam-save');
-if(scamSave){scamSave.addEventListener('click',function(){
-var u=document.getElementById('scam-user').value.trim();
-var k=document.getElementById('scam-key').value.trim();
-var err=document.getElementById('scam-err');
-if(!u||!k){err.textContent='用户名和 API Key 都不能为空';return;}
+pcToggle.textContent=show?'隐藏':'显示';});}
+var pcSave=document.getElementById('pc-save');
+if(pcSave){pcSave.addEventListener('click',function(){
+var k=document.getElementById('pc-key').value.trim();
+var err=document.getElementById('pc-err');
+if(!k){err.textContent='API Key 不能为空';return;}
 err.textContent='';
-postJSON('/api/scamalytics',{username:u,key:k},scamSave).then(function(x){
+postJSON('/api/proxycheck',{key:k},pcSave).then(function(x){
 if(x.j.ok){toast('已保存，守护进程下一轮刷新自动生效，无需重启');
 setTimeout(function(){location.reload();},600);}
 else{err.textContent=x.j.error||'保存失败';}});});}
-var scamClear=document.getElementById('scam-clear');
-if(scamClear){scamClear.addEventListener('click',function(){
-showConfirm('清除 Scamalytics 凭据','清除后外部欺诈分功能回到休眠，守护进程下一轮刷新起生效（本地清洁度与排名不受影响）。','清除',true,function(){
-postJSON('/api/scamalytics-clear',{},scamClear).then(function(x){
+var pcClear=document.getElementById('pc-clear');
+if(pcClear){pcClear.addEventListener('click',function(){
+showConfirm('清除 proxycheck.io 凭据','清除后外部风险分功能回到休眠，守护进程下一轮刷新起生效（本地清洁度与排名不受影响）。','清除',true,function(){
+postJSON('/api/proxycheck-clear',{},pcClear).then(function(x){
 if(x.j.ok){toast('已清除，功能回到休眠');
 setTimeout(function(){location.reload();},600);}
-else{document.getElementById('scam-err').textContent=x.j.error||'清除失败';}});});});}
+else{document.getElementById('pc-err').textContent=x.j.error||'清除失败';}});});});}
 </script>
-""" % (scam_status, scam_clear)
+""" % (pc_status, pc_clear)
     # 卡片顺序：出口国家第一（用户 2026-12-09 定），其余相对顺序不变。
     return """
 <div class="card"><h2>出口国家</h2>
@@ -1233,7 +1208,7 @@ note.textContent='切换超时，可去日志查看。';}};
         "".join(opts), esc(country_name(cur_country)),
         "true" if ra else "false", "已开" if ra else "已关",
         "true" if en else "false", "已开" if en else "已关",
-        esc(settings["port"]), scam_card, json.dumps(cur_country))
+        esc(settings["port"]), pc_card, json.dumps(cur_country))
 
 
 def logs_body(events, cls_filter):
@@ -1606,37 +1581,36 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(200, {"ok": False, "error": "操作失败：%s" % out})
             return
-        if path == "/api/scamalytics":
-            # 网页填 Key：凭据只落 scamalytics.key（格式与脚本侧写入口完全
-            # 一致），响应只回状态——用户名/Key 不进响应体、不进日志/events。
+        if path == "/api/proxycheck":
+            # 网页填 Key：凭据只落 proxycheck.key（格式与脚本侧写入口完全
+            # 一致），响应只回状态——Key 不进响应体、不进日志/events。
             s = self._require_api()
             if not s or not self._check_csrf(s):
                 return
             data = self._json_body()
-            user = str(data.get("username", "")).strip()
             key = str(data.get("key", "")).strip()
-            if not user or not key:
+            if not key:
                 self._json(200, {"ok": False,
-                                 "error": "用户名和 API Key 都不能为空"})
+                                 "error": "API Key 不能为空"})
                 return
-            if any(c in user or c in key for c in "\r\n"):
+            if any(c in key for c in "\r\n"):
                 self._json(200, {"ok": False,
-                                 "error": "用户名和 Key 不能含换行"})
+                                 "error": "Key 不能含换行"})
                 return
             try:
-                save_scamalytics_key(user, key)
+                save_proxycheck_key(key)
             except OSError:
                 self._json(200, {"ok": False, "error": "写入凭据文件失败"})
                 return
-            security_log(ip, "scamalytics_key_saved")
+            security_log(ip, "proxycheck_key_saved")
             self._json(200, {"ok": True})
             return
-        if path == "/api/scamalytics-clear":
+        if path == "/api/proxycheck-clear":
             s = self._require_api()
             if not s or not self._check_csrf(s):
                 return
-            if clear_scamalytics_key():
-                security_log(ip, "scamalytics_key_cleared")
+            if clear_proxycheck_key():
+                security_log(ip, "proxycheck_key_cleared")
                 self._json(200, {"ok": True})
             else:
                 self._json(200, {"ok": False, "error": "删除凭据文件失败"})

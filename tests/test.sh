@@ -1431,51 +1431,56 @@ try:
     print("VG_ENSURE_FAKEALIVE_OK")
 finally:
     m.check_exit = _real_ce
-# --- Scamalytics：响应解析（官方 v3 嵌套形状/扁平兼容/错误与越界拒绝） ---
-assert m.scamalytics_parse({"scamalytics": {"status": "ok", "scamalytics_score": 6, "scamalytics_risk": "low"}}) == {"fraud_score": 6, "risk": "low"}
-assert m.scamalytics_parse({"scamalytics": {"status": "ok", "scamalytics_score": 100}})["fraud_score"] == 100
-assert m.scamalytics_parse({"ip": "1.2.3.4", "score": "85", "risk": "high"}) == {"fraud_score": 85, "risk": "high"}
-assert m.scamalytics_parse({"scamalytics": {"status": "error", "scamalytics_score": 6}}) is None
-assert m.scamalytics_parse({"scamalytics": {"status": "ok", "scamalytics_score": 101}}) is None
-assert m.scamalytics_parse({"scamalytics": {"status": "ok", "scamalytics_score": True}}) is None
-assert m.scamalytics_parse({"foo": 1}) is None and m.scamalytics_parse(None) is None
-print("VG_SCAM_PARSE_OK")
-# --- Scamalytics：凭据热读（两行制；缺失/不完整 = 功能关闭） ---
+# --- proxycheck：响应解析（v2 以 IP 为键；risk 优先、risk_score 容忍、status 非 ok/缺字段/非整数/越界拒绝） ---
+assert m.proxycheck_parse({"status": "ok", "10.1.1.1": {"risk": 6, "proxy": "no", "type": "Residential"}}, "10.1.1.1") == {"fraud_score": 6}
+assert m.proxycheck_parse({"status": "ok", "10.1.1.1": {"risk": 100}}, "10.1.1.1")["fraud_score"] == 100
+assert m.proxycheck_parse({"status": "ok", "10.1.1.1": {"risk": 0, "risk_score": 90}}, "10.1.1.1") == {"fraud_score": 0}
+assert m.proxycheck_parse({"status": "ok", "10.1.1.1": {"risk_score": 85}}, "10.1.1.1") == {"fraud_score": 85}
+assert m.proxycheck_parse({"status": "error", "10.1.1.1": {"risk": 6}}, "10.1.1.1") is None
+assert m.proxycheck_parse({"status": "ok", "10.1.1.1": {"proxy": "no"}}, "10.1.1.1") is None
+assert m.proxycheck_parse({"status": "ok", "10.1.1.1": {"risk": "high"}}, "10.1.1.1") is None
+assert m.proxycheck_parse({"status": "ok", "10.1.1.1": {"risk": 6.5}}, "10.1.1.1") is None
+assert m.proxycheck_parse({"status": "ok", "10.1.1.1": {"risk": 101}}, "10.1.1.1") is None
+assert m.proxycheck_parse({"status": "ok", "10.1.1.1": {"risk": True}}, "10.1.1.1") is None
+assert m.proxycheck_parse({"status": "ok"}, "10.1.1.1") is None
+assert m.proxycheck_parse(None, "10.1.1.1") is None and m.proxycheck_parse({"foo": 1}, "10.1.1.1") is None
+print("VG_PC_PARSE_OK")
+# --- proxycheck：凭据热读（单行制；缺失/为空 = 功能关闭） ---
 import time as _st
 _td = tempfile.mkdtemp()
-_kp = os.path.join(_td, "scamalytics.key")
-assert m.load_scamalytics_credentials(_kp) is None
-with open(_kp, "w") as f: f.write("onlyuser\n")
-assert m.load_scamalytics_credentials(_kp) is None
-with open(_kp, "w") as f: f.write("user1\nkey1\n")
-assert m.load_scamalytics_credentials(_kp) == ("user1", "key1")
-print("VG_SCAM_CREDS_OK")
-# --- Scamalytics：缓存 TTL 命中不查、过期重查、每轮新查上限 10、失败置 null 不缓存、落盘可重读 ---
+_kp = os.path.join(_td, "proxycheck.key")
+assert m.load_proxycheck_key(_kp) is None
+with open(_kp, "w") as f: f.write("\n")
+assert m.load_proxycheck_key(_kp) is None
+with open(_kp, "w") as f: f.write("key1\n")
+assert m.load_proxycheck_key(_kp) == "key1"
+print("VG_PC_CREDS_OK")
+# --- proxycheck：缓存 TTL 命中不查、过期重查、每轮新查上限 10、失败置 null 不缓存、落盘可重读 ---
 _now = 1700000000.0
-_cp = os.path.join(_td, "scamalytics_cache.json")
+_cp = os.path.join(_td, "proxycheck_cache.json")
 _cache = {
-    "10.0.0.1": {"fraud_score": 10, "risk": "low", "checked_at": _now - 3600},
-    "10.0.0.2": {"fraud_score": 20, "risk": "low", "checked_at": _now - 8 * 24 * 3600},
+    "10.0.0.1": {"fraud_score": 10, "checked_at": _now - 3600},
+    "10.0.0.2": {"fraud_score": 20, "checked_at": _now - 8 * 24 * 3600},
 }
 _calls = []
-def _fake_q(ip, creds):
+def _fake_q(ip, key):
     _calls.append(ip)
     if ip == "10.0.0.3":
         return None
-    return {"fraud_score": 80, "risk": "high"}
+    return {"fraud_score": 80}
 _snodes = ([{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}, {"ip": "10.0.0.3"}]
            + [{"ip": "10.0.1.%d" % i} for i in range(10)])
-_nq = m.enrich_scamalytics(_snodes, ("u", "k"), _cache, now=_now, query_fn=_fake_q, cache_path=_cp)
+_nq = m.enrich_proxycheck(_snodes, "k", _cache, now=_now, query_fn=_fake_q, cache_path=_cp)
 assert _nq == 10 and len(_calls) == 10 and "10.0.0.1" not in _calls, _calls
 assert _snodes[0]["ext_fraud"] == 10 and _snodes[0]["ext_clean"] == 90
 assert _snodes[1]["ext_fraud"] == 80 and _snodes[1]["ext_clean"] == 20
 assert _snodes[2]["ext_fraud"] is None and _snodes[2]["ext_clean"] is None
 assert _snodes[-1]["ext_fraud"] is None and _snodes[-2]["ext_fraud"] is None
-_re = m.load_scamalytics_cache(_cp)
+_re = m.load_proxycheck_cache(_cp)
 assert _re["10.0.0.2"]["fraud_score"] == 80 and _re["10.0.0.2"]["checked_at"] == _now
 assert "10.0.0.3" not in _re
-print("VG_SCAM_ENRICH_OK")
-# --- Scamalytics：fraud >= 50 过滤判定；榜单条目带 ext 字段、节点无 ext 键则条目零变化 ---
+print("VG_PC_ENRICH_OK")
+# --- proxycheck：risk >= 50 过滤判定；榜单条目带 ext 字段、节点无 ext 键则条目零变化 ---
 assert m.ext_fraud_blocked({"ext_fraud": 50}) and m.ext_fraud_blocked({"ext_fraud": 99})
 assert not m.ext_fraud_blocked({"ext_fraud": 49})
 assert not m.ext_fraud_blocked({"ext_fraud": None}) and not m.ext_fraud_blocked({})
@@ -1486,40 +1491,40 @@ _en = [{"hostname": "x", "ip": "10.9.9.1", "score": 5, "speed": 100, "country_co
 _erk = m.pool_ranking(_en, {}, pref_country="JP")
 assert _erk[0]["ext_fraud"] == 5 and _erk[0]["ext_clean"] == 95
 assert "ext_fraud" not in _erk[1] and "ext_clean" not in _erk[1]
-print("VG_SCAM_RANKING_OK")
-# --- Scamalytics：刷新管线接入——配 Key 时 fraud>=50 被剔、其余带 ext 字段；无 Key 时整段跳过零变化 ---
-_real_cred, _real_sq = m.load_scamalytics_credentials, m.scamalytics_query
-_real_scp = m.SCAMALYTICS_CACHE_PATH
-m.SCAMALYTICS_CACHE_PATH = os.path.join(_td, "pipe_cache.json")
+print("VG_PC_RANKING_OK")
+# --- proxycheck：刷新管线接入——配 Key 时 risk>=50 被剔、其余带 ext 字段；无 Key 时整段跳过零变化 ---
+_real_cred, _real_sq = m.load_proxycheck_key, m.proxycheck_query
+_real_scp = m.PROXYCHECK_CACHE_PATH
+m.PROXYCHECK_CACHE_PATH = os.path.join(_td, "pipe_cache.json")
 def _probe2(pool):
     for n in pool:
         n["latency_ms"] = 10.0; n["loss_pct"] = 0.0
     return pool
 try:
     m.fetch_nodes = lambda: [
-        {"hostname": "scam-good", "ip": "203.0.113.96", "score": 10, "speed": 100, "country_code": "JP", "config_b64": ""},
-        {"hostname": "scam-bad", "ip": "203.0.113.97", "score": 10, "speed": 100, "country_code": "JP", "config_b64": ""},
+        {"hostname": "pc-good", "ip": "203.0.113.96", "score": 10, "speed": 100, "country_code": "JP", "config_b64": ""},
+        {"hostname": "pc-bad", "ip": "203.0.113.97", "score": 10, "speed": 100, "country_code": "JP", "config_b64": ""},
     ]
     m.lookup_types = lambda ips, cache: {"203.0.113.96": dict(RES_FULL), "203.0.113.97": dict(RES_FULL)}
     m.probe_latencies = _probe2
-    m.load_scamalytics_credentials = lambda path=None: ("u", "k")
-    m.scamalytics_query = lambda ip, creds, timeout=None: {"fraud_score": 90, "risk": "high"} if ip.endswith(".97") else {"fraud_score": 5, "risk": "low"}
+    m.load_proxycheck_key = lambda path=None: "k"
+    m.proxycheck_query = lambda ip, key, timeout=None: {"fraud_score": 90} if ip.endswith(".97") else {"fraud_score": 5}
     _g6 = m.Gateway()
     _g6.settings = {"country": "JP", "port": 17928, "enabled": True}
-    _g6.scam_cache = {}
+    _g6.pc_cache = {}
     _g6.refresh_nodes()
-    assert [n["hostname"] for n in _g6.pool] == ["scam-good"], [n["hostname"] for n in _g6.pool]
+    assert [n["hostname"] for n in _g6.pool] == ["pc-good"], [n["hostname"] for n in _g6.pool]
     assert _g6.pool[0]["ext_fraud"] == 5 and _g6.pool[0]["ext_clean"] == 95
-    print("VG_SCAM_PIPE_OK")
-    m.load_scamalytics_credentials = lambda path=None: None
+    print("VG_PC_PIPE_OK")
+    m.load_proxycheck_key = lambda path=None: None
     _g7 = m.Gateway()
     _g7.settings = {"country": "JP", "port": 17928, "enabled": True}
     _g7.refresh_nodes()
     assert len(_g7.pool) == 2 and all("ext_fraud" not in n for n in _g7.pool)
-    print("VG_SCAM_OFF_OK")
+    print("VG_PC_OFF_OK")
 finally:
-    m.load_scamalytics_credentials, m.scamalytics_query = _real_cred, _real_sq
-    m.SCAMALYTICS_CACHE_PATH = _real_scp
+    m.load_proxycheck_key, m.proxycheck_query = _real_cred, _real_sq
+    m.PROXYCHECK_CACHE_PATH = _real_scp
     m.fetch_nodes, m.lookup_types, m.probe_latencies = _real_fn, _real_lt, _real_pl
 PYEOF
 PYTHONDONTWRITEBYTECODE=1 python3 /tmp/vpngate-unit.py >/tmp/vps-tools-vpngate-unit.out 2>&1
@@ -1565,14 +1570,14 @@ check "单测 坏名单冷却命中/到期释放/落盘剔过期" "grep -q VG_BA
 check "单测 mark_bad 落盘且立即剔池" "grep -q VG_MARKBAD_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 刷新管线逐层过滤（高风险/坏名单/探活）" "grep -q VG_REFRESH_PIPE_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 ensure 遇假活记坏名单并放弃该节点" "grep -q VG_ENSURE_FAKEALIVE_OK /tmp/vps-tools-vpngate-unit.out"
-check "单测 Scamalytics 响应解析（嵌套/扁平/错误/越界）" "grep -q VG_SCAM_PARSE_OK /tmp/vps-tools-vpngate-unit.out"
-check "单测 Scamalytics 凭据热读（两行制/缺失即关）" "grep -q VG_SCAM_CREDS_OK /tmp/vps-tools-vpngate-unit.out"
-check "单测 Scamalytics 缓存 TTL/每轮上限 10/失败不缓存/落盘" "grep -q VG_SCAM_ENRICH_OK /tmp/vps-tools-vpngate-unit.out"
-check "单测 Scamalytics 过滤判定与榜单 ext 字段（无键零变化）" "grep -q VG_SCAM_RANKING_OK /tmp/vps-tools-vpngate-unit.out"
-check "单测 Scamalytics 管线接入（fraud>=50 剔除）" "grep -q VG_SCAM_PIPE_OK /tmp/vps-tools-vpngate-unit.out"
-check "单测 Scamalytics 无 Key 关闭态零变化" "grep -q VG_SCAM_OFF_OK /tmp/vps-tools-vpngate-unit.out"
-check "守护进程 Scamalytics 端点与配额常量（静态）" "grep -q 'api11.scamalytics.com' lib/vpngate.py && grep -q 'SCAMALYTICS_MAX_NEW_PER_REFRESH = 10' lib/vpngate.py && grep -q 'SCAMALYTICS_CACHE_TTL' lib/vpngate.py"
-check "Scamalytics 写 key 函数保留（0600/静默读入），菜单已无此项" "grep -q 'vpngate_set_scamalytics' lib/vpngate.sh && grep -q 'scamalytics.key' lib/vpngate.sh && grep -q 'chmod 600' lib/vpngate.sh && grep -q 'read -rsp' lib/vpngate.sh && ! grep -q 'vpngate_set_scamalytics; pause' lib/vpngate.sh"
+check "单测 proxycheck 响应解析（risk/risk_score/status/缺字段/非整数）" "grep -q VG_PC_PARSE_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 proxycheck 凭据热读（单行制/缺失即关）" "grep -q VG_PC_CREDS_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 proxycheck 缓存 TTL/每轮上限 10/失败不缓存/落盘" "grep -q VG_PC_ENRICH_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 proxycheck 过滤判定与榜单 ext 字段（无键零变化）" "grep -q VG_PC_RANKING_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 proxycheck 管线接入（risk>=50 剔除）" "grep -q VG_PC_PIPE_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 proxycheck 无 Key 关闭态零变化" "grep -q VG_PC_OFF_OK /tmp/vps-tools-vpngate-unit.out"
+check "守护进程 proxycheck 端点与配额常量（静态）" "grep -q 'proxycheck.io/v2' lib/vpngate.py && grep -q 'PROXYCHECK_MAX_NEW_PER_REFRESH = 10' lib/vpngate.py && grep -q 'PROXYCHECK_CACHE_TTL' lib/vpngate.py"
+check "proxycheck 写 key 函数保留（0600/静默读入），菜单已无此项" "grep -q 'vpngate_set_proxycheck' lib/vpngate.sh && grep -q 'proxycheck.key' lib/vpngate.sh && grep -q 'chmod 600' lib/vpngate.sh && grep -q 'read -rsp' lib/vpngate.sh && ! grep -q 'vpngate_set_proxycheck; pause' lib/vpngate.sh"
 check "守护进程有实测探活与坏名单（静态）" "grep -q 'def parse_ping_output' lib/vpngate.py && grep -q 'def probe_latencies' lib/vpngate.py && grep -q 'BAD_NODES_PATH' lib/vpngate.py && grep -q 'PING_COUNT = 10' lib/vpngate.py"
 check "守护进程主循环每 tick 检查手动刷新信号" "grep -q 'self.handle_refresh_request()' lib/vpngate.py"
 check "守护进程清洁度权重为常量且 asname 已进查询字段" "grep -q 'CLEAN_PENALTY_PROXY' lib/vpngate.py && grep -q 'asname' lib/vpngate.py"
@@ -1617,7 +1622,7 @@ check "接线函数齐全（xray/hy2/vpngate 三侧）" "grep -q '^xray_vpngate_
 check "逐条规则已回退干净（无 rules/规则引擎/ACL 表达式映射）" "! grep -q 'rules\.json' lib/vpngate.sh lib/xray.sh lib/hysteria2.sh && ! grep -q 'vpngate_rules_engine' lib/vpngate.sh && ! grep -q 'suffix(' lib/hysteria2.sh && ! grep -q 'vpngate_rules_menu' lib/vpngate.sh"
 check "接线不带 sniffing（全量靠入站兜底路由、域名走 SOCKS 远端解析）" "! grep -q '\"sniffing\"' lib/xray.sh"
 check "route_all 投影与唯一写入口齐全，菜单已无拨动项" "grep -q 'route_all' lib/vpngate.sh && grep -q '全部流量走住宅出口' lib/vpngate.sh && grep -q '^vpngate_route_all_set()' lib/vpngate.sh && ! grep -q 'vpngate_route_all_toggle; pause' lib/vpngate.sh"
-check "管理菜单只留部署类项（CLI 只部署：无国家/开关/填 Key 入口）" "grep -q 'echo \"5) 改 SOCKS 端口\"' lib/vpngate.sh && grep -q 'echo \"7) 安装网页控制台\"' lib/vpngate.sh && grep -q 'echo \"8) 卸载网页控制台\"' lib/vpngate.sh && ! grep -q '改出口国家' lib/vpngate.sh && ! grep -q '点此开' lib/vpngate.sh && ! grep -q '点此关' lib/vpngate.sh && ! grep -q '设置 Scamalytics' lib/vpngate.sh && ! grep -q 'vpngate_set_country; pause' lib/vpngate.sh"
+check "管理菜单只留部署类项（CLI 只部署：无国家/开关/填 Key 入口）" "grep -q 'echo \"5) 改 SOCKS 端口\"' lib/vpngate.sh && grep -q 'echo \"7) 安装网页控制台\"' lib/vpngate.sh && grep -q 'echo \"8) 卸载网页控制台\"' lib/vpngate.sh && ! grep -q '改出口国家' lib/vpngate.sh && ! grep -q '点此开' lib/vpngate.sh && ! grep -q '点此关' lib/vpngate.sh && ! grep -q '设置 proxycheck' lib/vpngate.sh && ! grep -q 'vpngate_set_country; pause' lib/vpngate.sh"
 check "Hy2 直连只作本机公网 IP 豁免（带 cidr match、非兜底）" "grep -q 'outbound: vpngate' lib/hysteria2.sh && grep -q 'outbound: direct' lib/hysteria2.sh && grep -q 'match: cidr' lib/hysteria2.sh"
 check "管理面豁免：vpngate_apply 开态取 public_ip 并下传两核心" "grep -q 'public_ip' lib/vpngate.sh && grep -q 'xray_vpngate_apply \"\$mode\" \"\$port\" \"\$self_ip\"' lib/vpngate.sh && grep -q 'hy2_vpngate_apply \"\$mode\" \"\$port\" \"\$self_ip\"' lib/vpngate.sh"
 # 开关存储：settings.json 的 route_all 默认 false、set 写入口同步 state+settings、其他设置改动不丢这个键
@@ -2048,7 +2053,7 @@ check "round trip（trojan-x 开）：开->关后与模板逐字节一致" "grep
 # 22. VPNGate 网关第三步（网页控制台）：单用户 allen314 首登强制改密、会话/CSRF/限速；
 # 写操作只许经脚本侧既有入口（route_all 唯一入口桩验、国家/启停真实投影链验）；日志 200 条 + 三类筛选；
 # 通用化（与域名无关：相对跳转、Cookie 不绑 Domain、X-Forwarded-Proto 定 Secure、限速按 X-Forwarded-For 记账）；
-# Scamalytics 网页填 Key（与脚本侧共写同一 scamalytics.key、格式一致、不外泄）+ 脚本管理菜单只留部署类项（CLI 只部署）
+# proxycheck 网页填 Key（与脚本侧共写同一 proxycheck.key、格式一致、不外泄）+ 脚本管理菜单只留部署类项（CLI 只部署）
 check "控制台 py 语法" "python3 -c \"import ast; ast.parse(open('lib/vpngate_console.py', encoding='utf-8').read())\""
 check "控制台只绑回环且默认端口 17930" "grep -q 'HOST = \"127.0.0.1\"' lib/vpngate_console.py && grep -q 'VPNGATE_CONSOLE_PORT\", \"17930\"' lib/vpngate_console.py && grep -q 'VPNGATE_CONSOLE_DEFAULT_PORT=\"17930\"' lib/vpngate.sh"
 check "控制台无外部资源引用（无 http 字面量）" "! grep -q 'https\?://' lib/vpngate_console.py"
@@ -2065,7 +2070,7 @@ check "国家 Chip 折叠展开与清除筛选（静态）" "grep -q '展开全�
 check "vpngate.sh 有控制台管理与启停写入口" "grep -q '^vpngate_console_install()' lib/vpngate.sh && grep -q '^vpngate_console_uninstall()' lib/vpngate.sh && grep -q '^vpngate_set_enabled()' lib/vpngate.sh && grep -q 'vpngate-console' lib/vpngate.sh"
 check "route_all 写配置应用事件（events.log）" "grep -q 'events.log' lib/vpngate.sh && grep -q 'events.log' lib/vpngate_console.py"
 check "菜单有控制台安装/卸载项" "grep -q '安装网页控制台' lib/vpngate.sh && grep -q '卸载网页控制台' lib/vpngate.sh"
-check "控制台有 Scamalytics 网页填 Key（端点/同文件/掩码/清除）" "grep -q '/api/scamalytics' lib/vpngate_console.py && grep -q '/api/scamalytics-clear' lib/vpngate_console.py && grep -q 'SCAMALYTICS_KEY_PATH' lib/vpngate_console.py && grep -q 'def mask_username' lib/vpngate_console.py && grep -q 'scam-save' lib/vpngate_console.py && grep -q 'scam-clear' lib/vpngate_console.py"
+check "控制台有 proxycheck 网页填 Key（端点/同文件/保存/清除）" "grep -q '/api/proxycheck' lib/vpngate_console.py && grep -q '/api/proxycheck-clear' lib/vpngate_console.py && grep -q 'PROXYCHECK_KEY_PATH' lib/vpngate_console.py && grep -q 'pc-save' lib/vpngate_console.py && grep -q 'pc-clear' lib/vpngate_console.py"
 check "控制台错误槽位在开关行内（紧挨已开/已关、在说明文字之前）" "python3 -c \"
 src = open('lib/vpngate_console.py', encoding='utf-8').read()
 assert src.index('route-err') < src.index('开：经 Xray'), 'route-err 不在开关行内'
@@ -2163,7 +2168,7 @@ check "国家 Chip：超过 12 个折叠并带展开全部（+N）（渲染）" 
 check "计数口径：Chip 与可用总数按 ranking 行数（residential 不一致时以 ranking 为准）" "grep -q RANK_CALIBER_OK /tmp/vps-tools-chips.out"
 check "计数口径：控制页国家选项可用数同按 ranking 行数" "grep -q RANK_CALIBER_CONTROL_OK /tmp/vps-tools-chips.out"
 check "时间显示走 epoch+前端浏览器时区渲染（fmtTs/hydrateTs/data-ts/UTC 换算齐全）" "grep -q 'function fmtTs' lib/vpngate_console.py && grep -q 'function hydrateTs' lib/vpngate_console.py && grep -q 'data-ts' lib/vpngate_console.py && grep -q 'def log_time_to_epoch' lib/vpngate_console.py"
-check "页面不再用 now_str 预格式化上屏（now_str 只许写日志文件）" "! grep -q 'now_str(upd)' lib/vpngate_console.py && ! grep -q 'now_str(refreshed)' lib/vpngate_console.py && ! grep -q 'now_str(next_ref)' lib/vpngate_console.py && ! grep -q 'now_str(scam' lib/vpngate_console.py"
+check "页面不再用 now_str 预格式化上屏（now_str 只许写日志文件）" "! grep -q 'now_str(upd)' lib/vpngate_console.py && ! grep -q 'now_str(refreshed)' lib/vpngate_console.py && ! grep -q 'now_str(next_ref)' lib/vpngate_console.py && ! grep -q 'now_str(pc' lib/vpngate_console.py"
 check "/api/status 下发 updated_at epoch（总览状态更新时间轮询同口径）" "grep -q '\"updated_at\": (status or {}).get(\"updated_at\")' lib/vpngate_console.py"
 ( python3 - <<'PYEOF'
 import calendar, importlib.util, os
@@ -2193,12 +2198,12 @@ st = {'state': 'up', 'country_pref': 'JP', 'pool_total': 90,
 h = m.nodes_body(st, False, {'country': 'JP'})
 if 'id="pool-refreshed" data-ts="1700000000"' in h \
         and 'id="pool-next" data-ts="1700000900"' in h: print("NODE_TS_OK")
-with open(m.SCAMALYTICS_KEY_PATH, "w", encoding="utf-8") as f:
-    f.write("someuser\nsecretkey\n")
-os.utime(m.SCAMALYTICS_KEY_PATH, (1700000000, 1700000000))
+with open(m.PROXYCHECK_KEY_PATH, "w", encoding="utf-8") as f:
+    f.write("secretkey\n")
+os.utime(m.PROXYCHECK_KEY_PATH, (1700000000, 1700000000))
 h = m.control_body({'country': 'JP', 'route_all': False, 'enabled': True,
                     'port': 17928}, {'pool_ranking': []})
-if 'data-ts="1700000000"' in h and "设置于 2023-11-14" not in h: print("SCAM_TS_OK")
+if 'data-ts="1700000000"' in h and "设置于 2023-11-14" not in h: print("PC_TS_OK")
 PYEOF
 ) >/tmp/vps-tools-tscal.out 2>&1
 check "日志字符串时间按 UTC 换算 epoch（非法字符串回落 None）" "grep -q TS_UTC_OK /tmp/vps-tools-tscal.out && grep -q TS_BAD_OK /tmp/vps-tools-tscal.out"
@@ -2206,7 +2211,7 @@ check "日志页事件：守护日志与 events.log 两源都带 epoch 且倒序
 check "日志页事件行输出 data-ts epoch（原字符串不裸显）" "grep -q EV_RENDER_OK /tmp/vps-tools-tscal.out"
 check "总览状态更新时间输出 data-ts epoch（无服务端预格式化串）" "grep -q OV_TS_OK /tmp/vps-tools-tscal.out"
 check "节点页更新于/下次输出 data-ts epoch" "grep -q NODE_TS_OK /tmp/vps-tools-tscal.out"
-check "Scamalytics 设置时间输出 data-ts epoch" "grep -q SCAM_TS_OK /tmp/vps-tools-tscal.out"
+check "proxycheck 设置时间输出 data-ts epoch" "grep -q PC_TS_OK /tmp/vps-tools-tscal.out"
 ( export VPS_TOOLS_DRY_RUN=1 VPS_TOOLS_DIR=/tmp/vps-tools-console-sh
   rm -rf /tmp/vps-tools-console-sh
   source lib/core.sh; source lib/vpngate.sh
@@ -2316,7 +2321,7 @@ if phase == "stub":
     assert 'id="ccf-btn"' not in body and "ccf-box" not in body and "ms-panel" not in body; print("S_CHIP_NO_OLD")
     assert "<b>4</b> 个 · <b>2</b> 个国家" in body; print("S_CHIP_OVERVIEW")
     assert '可用 <b>4</b> 个 · <b>2</b> 个国家' in body and '住宅节点总数（池 90）' in body; print("S_POOL_OVERVIEW_COPY")
-    assert "权威分" in body and "Scamalytics" in body and ">95<" in body; print("S_RANK_EXT")
+    assert "权威分" in body and "proxycheck.io" in body and ">95<" in body; print("S_RANK_EXT")
     assert 'class="sortable"' in body and 'data-s-lat' in body and 'data-k="loss"' in body; print("S_SORT_UI")
     assert '排序仅影响显示' in body and 'data-ip="198.51.100.21"' in body; print("S_SORT_NOTE")
     st, _, body = jpost(op, base, "/api/pool-refresh", {}, csrf)
@@ -2447,42 +2452,42 @@ elif phase == "legacy":
     csrf = csrf_of(body)
     st, _, body = jpost(op, base, "/api/pool-refresh", {}, csrf)
     assert json.loads(body)["ok"] is True; print("L_REFRESH_OK")
-elif phase == "scam":
-    # Scamalytics 网页填 Key：未登录/must_change/CSRF/空值全拒；保存落盘
-    # 格式与脚本侧一致（两行 + 0600）；页面只显掩码、Key 与用户名全文不外泄；
-    # 清除后文件消失、状态回未设置。argv[3] = fixture 数据目录。
+elif phase == "pckey":
+    # proxycheck 网页填 Key：未登录/must_change/CSRF/空值全拒；保存落盘
+    # 格式与脚本侧一致（单行 + 0600）；页面只显已设置/未设置与设置时间、
+    # Key 不外泄；清除后文件消失、状态回未设置。argv[3] = fixture 数据目录。
     import os, stat as _stat
-    keypath = os.path.join(sys.argv[3], "scamalytics.key")
-    FU, FK = "scamuser42", "TESTKEY-SECRET-9876543210"
+    keypath = os.path.join(sys.argv[3], "proxycheck.key")
+    FK = "TESTKEY-SECRET-9876543210"
     op = opener()
-    st, _, _ = jpost(op, base, "/api/scamalytics", {"username": FU, "key": FK})
+    st, _, _ = jpost(op, base, "/api/proxycheck", {"key": FK})
     assert st == 401; print("K_UNAUTH")
     req(op, "POST", base + "/login", {"username": "allen314", "password": "allen314"})
-    st, _, body = jpost(op, base, "/api/scamalytics", {"username": FU, "key": FK})
+    st, _, body = jpost(op, base, "/api/proxycheck", {"key": FK})
     assert st == 403 and "须先改密码" in body; print("K_MUST_BLOCK")
     req(op, "POST", base + "/change-password",
-        {"current": "allen314", "new": "scampass123", "confirm": "scampass123"})
+        {"current": "allen314", "new": "pckeypass123", "confirm": "pckeypass123"})
     st, _, body = req(op, "GET", base + "/control")
-    assert st == 200 and "Scamalytics" in body and "未设置" in body \
-        and 'id="scam-save"' in body; print("K_UI_UNSET")
+    assert st == 200 and "proxycheck.io" in body and "未设置" in body \
+        and 'id="pc-save"' in body; print("K_UI_UNSET")
     csrf = csrf_of(body)
-    st, _, _ = jpost(op, base, "/api/scamalytics", {"username": FU, "key": FK})
+    st, _, _ = jpost(op, base, "/api/proxycheck", {"key": FK})
     assert st == 403; print("K_CSRF_REJECT")
-    st, _, body = jpost(op, base, "/api/scamalytics", {"username": FU, "key": ""}, csrf)
+    st, _, body = jpost(op, base, "/api/proxycheck", {"key": ""}, csrf)
     assert json.loads(body)["ok"] is False; print("K_EMPTY_REJECT")
-    st, _, body = jpost(op, base, "/api/scamalytics", {"username": FU, "key": FK}, csrf)
-    assert json.loads(body)["ok"] is True and FK not in body and FU not in body; print("K_SAVE_OK")
+    st, _, body = jpost(op, base, "/api/proxycheck", {"key": FK}, csrf)
+    assert json.loads(body)["ok"] is True and FK not in body; print("K_SAVE_OK")
     raw = open(keypath, "rb").read()
-    assert raw == (FU + "\n" + FK + "\n").encode(); print("K_FILE_FORMAT")
+    assert raw == (FK + "\n").encode(); print("K_FILE_FORMAT")
     assert _stat.S_IMODE(os.stat(keypath).st_mode) == 0o600; print("K_FILE_PERMS")
     st, _, body = req(op, "GET", base + "/control")
-    assert "已设置" in body and "设置于" in body and "sc***42" in body; print("K_UI_MASKED")
-    assert FK not in body and FU not in body; print("K_UI_NOLEAK")
-    st, _, body = jpost(op, base, "/api/scamalytics-clear", {}, csrf)
+    assert "已设置" in body and "设置于" in body; print("K_UI_SET")
+    assert FK not in body; print("K_UI_NOLEAK")
+    st, _, body = jpost(op, base, "/api/proxycheck-clear", {}, csrf)
     assert json.loads(body)["ok"] is True and FK not in body; print("K_CLEAR_OK")
     assert not os.path.exists(keypath); print("K_FILE_GONE")
     st, _, body = req(op, "GET", base + "/control")
-    assert "未设置" in body and 'id="scam-clear"' not in body; print("K_UI_CLEARED")
+    assert "未设置" in body and 'id="pc-clear"' not in body; print("K_UI_CLEARED")
 print("DRIVER_%s_DONE" % phase.upper())
 PYEOF
 # fixture A：桩脚本记录调用（验唯一入口被真调）
@@ -2596,7 +2601,7 @@ json.dump(st, open('data/status.json', 'w'))"
 for m in L_OVERVIEW_OK L_NODES_OK L_NO_RANK_TABLE L_REFRESH_OK DRIVER_LEGACY_DONE; do
   check "控制台老 status 兼容 $m" "grep -q '^$m\$' /tmp/vps-tools-console-f.out"
 done
-# fixture G：Scamalytics 网页填 Key（保存/掩码/清除/不外泄，独立数据目录）
+# fixture G：proxycheck 网页填 Key（保存/状态/清除/不外泄，独立数据目录）
 ( rm -rf /tmp/vps-tools-console-g && mkdir -p /tmp/vps-tools-console-g/data
   cd /tmp/vps-tools-console-g
   printf '#!/bin/sh\nexit 0\n' > stub.sh; chmod +x stub.sh
@@ -2604,10 +2609,10 @@ done
     PYTHONDONTWRITEBYTECODE=1 python3 "$CONSOLE_PY" > server.log 2>&1 &
   SRVPID=$!
   for i in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:18794/login && break; sleep 0.2; done
-  python3 /tmp/vpngate-console-driver.py scam http://127.0.0.1:18794 /tmp/vps-tools-console-g/data
+  python3 /tmp/vpngate-console-driver.py pckey http://127.0.0.1:18794 /tmp/vps-tools-console-g/data
   kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
 ) >/tmp/vps-tools-console-g.out 2>&1
-for m in K_UNAUTH K_MUST_BLOCK K_UI_UNSET K_CSRF_REJECT K_EMPTY_REJECT K_SAVE_OK K_FILE_FORMAT K_FILE_PERMS K_UI_MASKED K_UI_NOLEAK K_CLEAR_OK K_FILE_GONE K_UI_CLEARED DRIVER_SCAM_DONE; do
+for m in K_UNAUTH K_MUST_BLOCK K_UI_UNSET K_CSRF_REJECT K_EMPTY_REJECT K_SAVE_OK K_FILE_FORMAT K_FILE_PERMS K_UI_SET K_UI_NOLEAK K_CLEAR_OK K_FILE_GONE K_UI_CLEARED DRIVER_PCKEY_DONE; do
   check "控制台填 Key $m" "grep -q '^$m\$' /tmp/vps-tools-console-g.out"
 done
 check "填 Key 全程假 Key 不进安全日志/事件/服务输出" "python3 -c \"
