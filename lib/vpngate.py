@@ -59,6 +59,14 @@
 #   proxycheck_cache.json：风险分缓存 {ip: {"fraud_score": int,
 #     "checked_at": 秒}}，TTL 7 天；每轮刷新新查上限 10 个 IP
 #     （免费档每天 1000 次，宁慢勿爆）。
+#   us_retained.json：美国节点跨轮保留表 {ip: 节点全量参数}（hostname/
+#     ip/score/ping/speed/国家/config_b64，重连所需参数齐备）。美国
+#     专属通道（用户 2026-12-10 拍板）：US 候选不因纸面不合格（非住宅
+#     标记/本地清洁度 <50）被直接剔除，改走独立隧道实连验证（出口
+#     验为 US 才入池，每轮上限 US_VERIFY_PER_REFRESH 个，超出的顺延
+#     下一轮）；已入池的 US 节点写入本表，后续轮次官方清单不再返回
+#     时并入候选复检，活着继续留在榜里；探活死、proxycheck risk
+#     >= 50（对 US 不豁免）或实连复验失败才移除并清掉保留记录。
 import base64
 import json
 import os
@@ -113,6 +121,8 @@ PROXYCHECK_CACHE_TTL = 7 * 24 * 3600  # 风险分缓存 7 天
 PROXYCHECK_MAX_NEW_PER_REFRESH = 10   # 每轮刷新新查上限（防爆配额；免费档每天 1000 次）
 PROXYCHECK_TIMEOUT = 5                # 单查超时（秒，短超时 fail-open）
 PROXYCHECK_FRAUD_FILTER = 50          # 新鲜外部分 risk >= 此值按高风险过滤
+# --- 美国节点专属通道（用户 2026-12-10 拍板，口径见文件头） ---
+US_VERIFY_PER_REFRESH = 3        # 纸面不合格 US 候选每轮实连验证上限（防刷新轮被拖长）
 
 BASE_DIR = os.environ.get("VPNGATE_DIR", "/opt/vps-tools/vpngate")
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
@@ -126,6 +136,8 @@ SWITCH_REQUEST_PATH = os.path.join(BASE_DIR, "switch.request")
 BAD_NODES_PATH = os.path.join(BASE_DIR, "bad_nodes.json")
 PROXYCHECK_KEY_PATH = os.path.join(BASE_DIR, "proxycheck.key")
 PROXYCHECK_CACHE_PATH = os.path.join(BASE_DIR, "proxycheck_cache.json")
+RETAINED_US_PATH = os.path.join(BASE_DIR, "us_retained.json")
+VERIFY_OVPN_PATH = os.path.join(BASE_DIR, "verify.ovpn")
 
 _log_lock = threading.Lock()
 
@@ -432,6 +444,8 @@ def _current_entry(node, types):
     if "ext_fraud" in node:
         e["ext_fraud"] = node.get("ext_fraud")
         e["ext_clean"] = node.get("ext_clean")
+    if node.get("_us_verified") or node.get("_from_retained"):
+        e["us_exception"] = True
     return e
 
 
@@ -494,7 +508,9 @@ def pool_ranking(pool, types, current_ip=None, pref_country="",
     current=True。score/speed 是 VPNGate 官方分/官方标称带宽（bps，
     非本地实测）；latency_ms/loss_pct 是本地实测。节点带 ext_fraud 键
     时（= 已接 proxycheck）条目再加 ext_fraud/ext_clean 两键；未接时
-    不加（关闭态零变化）。外部分只作过滤与展示，不进排序键。条目格式
+    不加（关闭态零变化）。外部分只作过滤与展示，不进排序键。经美国
+    专属通道入榜（实连验证通过）或跨轮保留并入的条目带内部标记
+    us_exception=True（前端不依赖，仅供排查）。条目格式
     改这里必须同步控制台（lib/vpngate_console.py 总览节点池卡）。
     current_node（隧道对象上的当前节点 dict）给出且其 IP 不在榜内时
     ——节点已掉出候选池但隧道还活着——强制补入一行标 current（见
@@ -525,6 +541,8 @@ def pool_ranking(pool, types, current_ip=None, pref_country="",
             if "ext_fraud" in n:
                 e["ext_fraud"] = n.get("ext_fraud")
                 e["ext_clean"] = n.get("ext_clean")
+            if n.get("_us_verified") or n.get("_from_retained"):
+                e["us_exception"] = True
             if current_ip and n.get("ip") == current_ip:
                 e["current"] = True
             out.append(e)
@@ -578,6 +596,47 @@ def is_bad_node(bad, ip, now=None):
         return False
     now = time.time() if now is None else now
     return now - ent["ts"] < BAD_NODE_COOLDOWN
+
+
+# --- 美国节点跨轮保留（us_retained.json） ---
+RETAINED_NODE_FIELDS = ("hostname", "ip", "score", "ping", "speed",
+                        "country_long", "country_code", "config_b64")
+
+
+def retained_record(node):
+    """节点 dict -> 保留记录：只留重检与重连所需的全量参数（解析
+    字段），运行时键（实测延迟/ext 分/内部标记）一律不带。"""
+    return {k: node.get(k) for k in RETAINED_NODE_FIELDS}
+
+
+def load_retained_us(path=RETAINED_US_PATH):
+    """读美国保留表 -> {ip: 记录}；文件缺失/损坏/条目非法（键与 ip
+    不符、非 US、缺 config）一律丢弃对应条目，绝不抛异常。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for ip, rec in data.items():
+        if (isinstance(rec, dict) and rec.get("ip") == ip
+                and rec.get("country_code") == "US"
+                and isinstance(rec.get("config_b64"), str)
+                and rec.get("config_b64")):
+            out[ip] = retained_record(rec)
+    return out
+
+
+def save_retained_us(retained, path=RETAINED_US_PATH):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(retained, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 # --- proxycheck.io 外部风险分（可选增强；无 Key 整体关闭、行为零变化） ---
@@ -953,24 +1012,27 @@ class Tunnel:
         self.dev = None
         self.node = None
 
-    def start(self, node):
+    def start(self, node, cfg_path=None):
         """第二层精验 + 拉起：写净化配置 -> 起 openvpn -> 等
-        'Initialization Sequence Completed'（真握手完成才算数，超时判死）。"""
+        'Initialization Sequence Completed'（真握手完成才算数，超时判死）。
+        cfg_path 缺省写 current.ovpn（主隧道）；实连验证传独立路径，
+        不覆盖主隧道的配置文件。"""
         self.stop()
         cfg = node.get("_ovpn") or decode_ovpn(node)
         if not cfg:
             return False
+        path = cfg_path or RUN_OVPN_PATH
         try:
-            with open(RUN_OVPN_PATH, "w", encoding="utf-8") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(cfg)
-            os.chmod(RUN_OVPN_PATH, 0o600)
+            os.chmod(path, 0o600)
         except OSError as e:
-            log("写当前 .ovpn 失败：%s" % e)
+            log("写 .ovpn 失败：%s" % e)
             return False
         before = list_tun_devices()
         try:
             self.proc = subprocess.Popen(
-                ["openvpn", "--config", RUN_OVPN_PATH],
+                ["openvpn", "--config", path],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1)
         except OSError as e:
@@ -1013,6 +1075,26 @@ class Tunnel:
             node.get("hostname", "?"), node.get("ip", "?"),
             node.get("country_code", "?"), self.dev))
         return True
+
+
+def verify_us_tunnel(node):
+    """美国纸面不合格候选的独立实连验证：用一次性 Tunnel（独立配置
+    文件 verify.ovpn，不动主隧道与其 current.ovpn）拉起 -> 出口校验
+    （连查两次防 ip-api 瞬时抖动，与 _try_node 同口径）-> 拆隧道。
+    出口查得到且国家为 US 才算通过，返回出口信息；握手/出口/国家
+    任一不过返回 None（调用方按假活口径记坏名单）。"""
+    t = Tunnel()
+    if not t.start(node, cfg_path=VERIFY_OVPN_PATH):
+        return None
+    try:
+        info = check_exit(t.dev)
+        if info is None:
+            info = check_exit(t.dev)
+    finally:
+        t.stop()
+    if info is None or info.get("country_code") != "US":
+        return None
+    return info
 
 
 # --- SOCKS5（只绑 127.0.0.1，出站绑 tun 设备） ---
@@ -1238,6 +1320,7 @@ class Gateway:
         self.pool = []       # 全部国家探活通过的候选（榜单与选路的共同来源）
         self.candidates = []  # 偏好国家内的候选（pool 的子集，按延迟序）
         self.bad = load_bad_nodes(BAD_NODES_PATH)
+        self.retained_us = load_retained_us(RETAINED_US_PATH)
         self.pc_cache = load_proxycheck_cache(PROXYCHECK_CACHE_PATH)
         self.exit_info = None
         self.manual_ip = None  # 手动切换指定的驻留节点 IP（None = 自动选择）
@@ -1256,6 +1339,11 @@ class Gateway:
             self.manual_ip = None  # 驻留节点被判坏：驻留自动解除
         self.bad[ip] = {"ts": time.time(), "reason": reason}
         save_bad_nodes(self.bad, BAD_NODES_PATH)
+        retained = getattr(self, "retained_us", None)
+        if retained is not None and ip in retained:
+            # 判坏的节点同步清掉美国保留记录：冷却期内不许靠保留表复活
+            del retained[ip]
+            save_retained_us(retained, RETAINED_US_PATH)
         self.pool = [n for n in self.pool if n.get("ip") != ip]
         self.candidates = [n for n in self.candidates if n.get("ip") != ip]
         log("节点 %s 记入坏名单（冷却 %d 分钟）：%s"
@@ -1270,47 +1358,118 @@ class Gateway:
             if not self.nodes:
                 self.nodes = load_nodes_cache()
             log("拉节点失败（HTTPS 验签口径，用缓存 %d 个）：%s" % (len(self.nodes), e))
-        ips = [n["ip"] for n in self.nodes if n.get("ip")]
+        # 跨轮保留的美国节点并入本轮工作集：官方清单已返回同一节点
+        # 时以官方数据为准（不并入、不重复出现两行），没返回才用保留
+        # 记录补上（副本打 _from_retained 标记）；坏名单冷却中的不
+        # 并入。类型查询覆盖工作集全部 IP（保留节点有类型缓存用缓存）。
+        official_ips = {n.get("ip") for n in self.nodes}
+        working = list(self.nodes)
+        for ip, rec in self.retained_us.items():
+            if ip in official_ips or is_bad_node(self.bad, ip):
+                continue
+            node = dict(rec)
+            node["_from_retained"] = True
+            working.append(node)
+        ips = [n["ip"] for n in working if n.get("ip")]
         self.types = lookup_types(ips, self.type_cache)
         # 候选池（全部国家）：住宅硬过滤 -> 清洁度高风险档（<50）直接
         # 过滤（与假活同等对待）-> 坏名单冷却中剔除 -> 本地实测探活，
         # 探活失败（ping 10 次全无响应且 TCP 也不通）不进池。
-        pool = []
-        for n in self.nodes:
-            t = self.types.get(n.get("ip", ""))
-            if not is_residential(t):
-                continue
-            if clean_score(t) < CLEAN_TIER_MEDIUM:
-                continue
+        # 美国专属通道：US 候选纸面不合格（非住宅标记或清洁度 <50）
+        # 不直接剔除，打 _us_needs_verify 标记随池走完探活与风险分，
+        # 最后走独立实连验证、通过才入池（见下方验证段）。
+        pre = []
+        for n in working:
             if is_bad_node(self.bad, n.get("ip", "")):
                 continue
-            pool.append(n)
-        self.pool = probe_latencies(pool)
+            t = self.types.get(n.get("ip", ""))
+            if is_residential(t) and clean_score(t) >= CLEAN_TIER_MEDIUM:
+                n.pop("_us_needs_verify", None)
+                pre.append(n)
+            elif n.get("country_code", "") == "US":
+                n["_us_needs_verify"] = True
+                pre.append(n)
+        probed = probe_latencies(pre)
         # proxycheck.io 外部风险分（配了 Key 才走这一段）：给探活通过
         # 的候选补查 ext 分（缓存优先、每轮新查有上限、失败 fail-open），
-        # 新鲜 risk >= 阈值按高风险过滤（与本地高风险档同等对待）；
-        # 外部分不进排序键。没配 Key 时整段跳过，并剥掉节点上可能残留
-        # 的 ext 键，保证关闭态与未接前逐字节一致。
+        # 新鲜 risk >= 阈值按高风险过滤（与本地高风险档同等对待，
+        # 对 US 不豁免）；外部分不进排序键。没配 Key 时整段跳过，并
+        # 剥掉节点上可能残留的 ext 键，保证关闭态与未接前逐字节一致。
         key = load_proxycheck_key()
         if key:
-            nq = enrich_proxycheck(self.pool, key, self.pc_cache)
-            kept = [n for n in self.pool if not ext_fraud_blocked(n)]
-            if len(kept) != len(self.pool):
+            nq = enrich_proxycheck(probed, key, self.pc_cache)
+            kept = [n for n in probed if not ext_fraud_blocked(n)]
+            if len(kept) != len(probed):
                 log("proxycheck.io 风险分过滤：剔除 %d 个（risk >= %d）"
-                    % (len(self.pool) - len(kept), PROXYCHECK_FRAUD_FILTER))
-                self.pool = kept
+                    % (len(probed) - len(kept), PROXYCHECK_FRAUD_FILTER))
+                probed = kept
             if nq:
                 log("proxycheck.io 本轮新查 %d 个 IP（每轮上限 %d）"
                     % (nq, PROXYCHECK_MAX_NEW_PER_REFRESH))
         else:
-            for n in self.pool:
+            for n in probed:
                 n.pop("ext_fraud", None)
                 n.pop("ext_clean", None)
+        # 美国实连验证段：纸面不合格者逐个用独立隧道验（复用
+        # verify_us_tunnel 的建隧道 + 出口校验逻辑），出口验为 US
+        # 且连通才入池；失败按假活口径记坏名单冷却。每轮上限
+        # US_VERIFY_PER_REFRESH 个，超出的顺延下一轮（本轮不入池；
+        # 已保留的顺延者保留记录不清，等下轮复验）。
+        pool = []
+        deferred_us = set()
+        verify_left = US_VERIFY_PER_REFRESH
+        for n in probed:
+            if not n.get("_us_needs_verify"):
+                pool.append(n)
+                continue
+            ip = n.get("ip", "")
+            if verify_left <= 0:
+                if n.get("_from_retained") or ip in self.retained_us:
+                    deferred_us.add(ip)
+                continue
+            verify_left -= 1
+            if verify_us_tunnel(n) is not None:
+                n["_us_verified"] = True
+                pool.append(n)
+                log("美国节点 %s 纸面不合格但实连验证通过，专属通道入池" % ip)
+            else:
+                self.mark_bad(ip, "美国节点实连验证失败")
+        self.pool = pool
+        self._sync_retained_us(working, deferred_us)
         self.candidates = self._country_candidates()
         self.last_refresh = time.time()
         log("候选池：探活通过 %d 个（偏好国家 %s 内 %d 个）"
             % (len(self.pool), self.settings["country"] or "不限",
                len(self.candidates)))
+
+    def _sync_retained_us(self, working, deferred_us):
+        """刷新末尾同步美国保留表（us_retained.json）：
+        - 本轮进池的 US 节点写入/刷新记录（参数取本轮节点全量字段）；
+        - 上轮保留、本轮已进工作集复检却没进池的（探活死、risk>=50
+          过滤、实连复验失败）删除记录；
+        - 仅因验证上限顺延的（deferred_us）保留记录等下一轮；
+        - 坏名单冷却中的记录一律清掉（mark_bad 已同步清，此处兜底）。
+        保留记录必进工作集（并入逻辑），故不在工作集的记录只剩
+        「官方又返回了同 IP」一种情况——那种记录由进池节点刷新。"""
+        working_ips = {n.get("ip") for n in working}
+        pool_us = {n.get("ip") for n in self.pool
+                   if n.get("country_code") == "US"}
+        new = {}
+        for ip, rec in self.retained_us.items():
+            if ip in deferred_us:
+                new[ip] = rec
+                continue
+            if ip in working_ips and ip not in pool_us:
+                continue  # 复检没过：移除并清记录
+            if is_bad_node(self.bad, ip):
+                continue
+            new[ip] = rec
+        for n in self.pool:
+            if n.get("country_code") == "US" and n.get("ip"):
+                new[n["ip"]] = retained_record(n)
+        if new != self.retained_us:
+            self.retained_us = new
+            save_retained_us(new, RETAINED_US_PATH)
 
     def _country_candidates(self):
         """从已探活的池按当前偏好国家取候选（坏名单冷却中的再剔一次），

@@ -1526,6 +1526,157 @@ finally:
     m.load_proxycheck_key, m.proxycheck_query = _real_cred, _real_sq
     m.PROXYCHECK_CACHE_PATH = _real_scp
     m.fetch_nodes, m.lookup_types, m.probe_latencies = _real_fn, _real_lt, _real_pl
+# --- 美国专属通道（2026-12-10 拍板）：保留表读写、纸面豁免 + 实连验证
+# 入池、验证失败记坏名单、risk>=50 不豁免、跨轮保留、保留节点死亡清
+# 记录、每轮验证上限 3、顺延保留记录、非 US 行为不变 ---
+_td2 = tempfile.mkdtemp()
+_real_rup, _real_bnp2 = m.RETAINED_US_PATH, m.BAD_NODES_PATH
+_real_vut = m.verify_us_tunnel
+m.RETAINED_US_PATH = os.path.join(_td2, "us_retained.json")
+m.BAD_NODES_PATH = os.path.join(_td2, "bad_nodes.json")
+_rec = {"hostname": "h", "ip": "10.3.0.1", "score": 1, "ping": 5, "speed": 7,
+        "country_long": "United States", "country_code": "US", "config_b64": "Y2Zn"}
+m.save_retained_us({"10.3.0.1": _rec,
+                    "10.3.0.2": dict(_rec, ip="10.3.0.2", country_code="KR"),
+                    "10.3.0.3": dict(_rec, ip="10.3.0.3", config_b64="")},
+                   m.RETAINED_US_PATH)
+_rl = m.load_retained_us(m.RETAINED_US_PATH)
+assert list(_rl) == ["10.3.0.1"] and _rl["10.3.0.1"]["config_b64"] == "Y2Zn", _rl
+print("VG_US_IO_OK")
+def _usnode(host, ip, cc="US"):
+    return {"hostname": host, "ip": ip, "score": 50, "ping": 10, "speed": 1000,
+            "country_long": "United States" if cc == "US" else "Japan",
+            "country_code": cc, "config_b64": "Y2Zn"}
+US_BAD_T = {"proxy": True, "hosting": False, "mobile": False,
+            "isp": "Some Proxy LLC", "org": "", "as": "AS1 X", "asname": "X"}
+_us = {"official": [], "types": {}, "dead": set(), "verify_ok": set(), "calls": []}
+def _us_probe(pool):
+    out = []
+    for n in pool:
+        if n["hostname"] in _us["dead"]:
+            continue
+        n["latency_ms"] = 10.0; n["loss_pct"] = 0.0
+        out.append(n)
+    return out
+def _us_verify(node):
+    _us["calls"].append(node["hostname"])
+    if node["hostname"] in _us["verify_ok"]:
+        return {"ip": node["ip"], "country_code": "US", "country": "United States",
+                "isp": "i", "residential": False}
+    return None
+def _us_gw(country="JP"):
+    g = m.Gateway()
+    g.settings = {"country": country, "port": 17928, "enabled": True}
+    g.bad = {}
+    g.pc_cache = {}
+    g.retained_us = {}
+    return g
+m.fetch_nodes = lambda: _us["official"]
+m.lookup_types = lambda ips, cache: _us["types"]
+m.probe_latencies = _us_probe
+m.verify_us_tunnel = _us_verify
+try:
+    # A 纸面不合格（proxy 标记）+ 探活过 + 实连过 -> 入池、榜单带
+    # us_exception、保留表落盘、偏好 US 时进候选
+    _us["official"] = [_usnode("us-paper-bad", "203.0.113.201")]
+    _us["types"] = {"203.0.113.201": dict(US_BAD_T)}
+    _us["verify_ok"] = {"us-paper-bad"}; _us["calls"] = []
+    _ga = _us_gw("US")
+    _ga.refresh_nodes()
+    assert [n["hostname"] for n in _ga.pool] == ["us-paper-bad"], _ga.pool
+    assert [n["hostname"] for n in _ga.candidates] == ["us-paper-bad"]
+    assert _us["calls"] == ["us-paper-bad"]
+    _rk = m.pool_ranking(_ga.pool, _ga.types, None, "US")
+    assert _rk[0].get("us_exception") is True, _rk
+    _disk = m.load_retained_us(m.RETAINED_US_PATH)
+    assert _disk["203.0.113.201"]["config_b64"] == "Y2Zn", _disk
+    print("VG_US_VERIFY_OK")
+    # B 实连失败 -> 不入池、记坏名单（假活口径）
+    _us["verify_ok"] = set(); _us["calls"] = []
+    _gb = _us_gw()
+    _gb.refresh_nodes()
+    assert _gb.pool == [] and "203.0.113.201" in _gb.bad, (_gb.pool, _gb.bad)
+    assert _us["calls"] == ["us-paper-bad"]
+    print("VG_US_VERIFY_BAD_OK")
+    # C risk>=50 对 US 不豁免：风险分过滤先行，实连验证根本不触发
+    _real_cred2 = m.load_proxycheck_key
+    _real_pq2 = m.proxycheck_query
+    _real_scp2 = m.PROXYCHECK_CACHE_PATH
+    m.PROXYCHECK_CACHE_PATH = os.path.join(_td2, "pc_cache.json")
+    m.load_proxycheck_key = lambda path=None: "k"
+    m.proxycheck_query = lambda ip, key, timeout=None: {"fraud_score": 90}
+    _us["verify_ok"] = {"us-paper-bad"}; _us["calls"] = []
+    try:
+        _gc = _us_gw()
+        _gc.refresh_nodes()
+        assert _gc.pool == [] and _us["calls"] == [], (_gc.pool, _us["calls"])
+    finally:
+        m.load_proxycheck_key, m.proxycheck_query = _real_cred2, _real_pq2
+        m.PROXYCHECK_CACHE_PATH = _real_scp2
+    print("VG_US_RISK_OK")
+    # D 跨轮保留：纸面合格 US 入池落盘 -> 官方清单消失后仍在榜（单行、
+    # 带 us_exception）；E 保留节点探活死亡 -> 出池且清保留记录
+    _us["official"] = [_usnode("us-good", "203.0.113.202")]
+    _us["types"] = {"203.0.113.202": dict(RES_FULL)}
+    _gd = _us_gw()
+    _gd.refresh_nodes()
+    assert [n["hostname"] for n in _gd.pool] == ["us-good"]
+    assert "203.0.113.202" in m.load_retained_us(m.RETAINED_US_PATH)
+    _us["official"] = []
+    _gd.refresh_nodes()
+    assert [n["hostname"] for n in _gd.pool] == ["us-good"], _gd.pool
+    _rk = m.pool_ranking(_gd.pool, _gd.types, None, "JP")
+    assert len(_rk) == 1 and _rk[0].get("us_exception") is True, _rk
+    print("VG_US_RETAIN_OK")
+    _us["dead"] = {"us-good"}
+    _gd.refresh_nodes()
+    assert _gd.pool == [], _gd.pool
+    assert "203.0.113.202" not in m.load_retained_us(m.RETAINED_US_PATH)
+    print("VG_US_RETAIN_DROP_OK")
+    _us["dead"] = set()
+    # F 每轮实连验证上限 3：第 4 个纸面不合格 US 本轮不验不入池不记坏
+    _us["official"] = [_usnode("us-v%d" % i, "203.0.113.21%d" % i) for i in range(4)]
+    _us["types"] = {n["ip"]: dict(US_BAD_T) for n in _us["official"]}
+    _us["verify_ok"] = {n["hostname"] for n in _us["official"]}; _us["calls"] = []
+    _gf = _us_gw()
+    _gf.refresh_nodes()
+    assert len(_us["calls"]) == 3 and len(_gf.pool) == 3, (_us["calls"], _gf.pool)
+    assert not _gf.bad
+    print("VG_US_CAP_OK")
+    # H 顺延：已保留的纸面不合格 US 排在 3 个新候选之后被顺延时，
+    # 本轮不入池但保留记录不清；下一轮轮到它复验通过回到池里
+    _us["official"] = [_usnode("us-old", "203.0.113.220")]
+    _us["types"] = {"203.0.113.220": dict(US_BAD_T)}
+    _us["verify_ok"] = {"us-old"}; _us["calls"] = []
+    _gh = _us_gw()
+    _gh.refresh_nodes()
+    assert [n["hostname"] for n in _gh.pool] == ["us-old"]
+    _us["official"] = [_usnode("us-new%d" % i, "203.0.113.23%d" % i) for i in range(3)]
+    _us["types"].update({n["ip"]: dict(US_BAD_T) for n in _us["official"]})
+    _us["verify_ok"] = {"us-old"} | {n["hostname"] for n in _us["official"]}
+    _us["calls"] = []
+    _gh.refresh_nodes()
+    assert len(_us["calls"]) == 3 and "us-old" not in _us["calls"], _us["calls"]
+    assert "us-old" not in [n["hostname"] for n in _gh.pool]
+    assert "203.0.113.220" in m.load_retained_us(m.RETAINED_US_PATH)
+    _us["official"] = []
+    _us["dead"] = {"us-new0", "us-new1", "us-new2"}
+    _gh.refresh_nodes()
+    assert [n["hostname"] for n in _gh.pool] == ["us-old"], _gh.pool
+    _us["dead"] = set()
+    print("VG_US_DEFER_OK")
+    # G 非 US 纸面不合格：行为与改前一致（直接剔除，不走实连验证）
+    _us["official"] = [_usnode("jp-paper-bad", "203.0.113.240", "JP")]
+    _us["types"] = {"203.0.113.240": dict(US_BAD_T)}
+    _us["verify_ok"] = {"jp-paper-bad"}; _us["calls"] = []
+    _gg = _us_gw()
+    _gg.refresh_nodes()
+    assert _gg.pool == [] and _us["calls"] == [], (_gg.pool, _us["calls"])
+    print("VG_NONUS_UNCHANGED_OK")
+finally:
+    m.verify_us_tunnel = _real_vut
+    m.RETAINED_US_PATH, m.BAD_NODES_PATH = _real_rup, _real_bnp2
+    m.fetch_nodes, m.lookup_types, m.probe_latencies = _real_fn, _real_lt, _real_pl
 PYEOF
 PYTHONDONTWRITEBYTECODE=1 python3 /tmp/vpngate-unit.py >/tmp/vps-tools-vpngate-unit.out 2>&1
 check "单测 .ovpn 过滤：危险指令被剥、正常指令与内联块保留、强制两项各一份" "grep -q VG_SANITIZE_OK /tmp/vps-tools-vpngate-unit.out"
@@ -1576,6 +1727,15 @@ check "单测 proxycheck 缓存 TTL/每轮上限 10/失败不缓存/落盘" "gre
 check "单测 proxycheck 过滤判定与榜单 ext 字段（无键零变化）" "grep -q VG_PC_RANKING_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 proxycheck 管线接入（risk>=50 剔除）" "grep -q VG_PC_PIPE_OK /tmp/vps-tools-vpngate-unit.out"
 check "单测 proxycheck 无 Key 关闭态零变化" "grep -q VG_PC_OFF_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 美国保留表读写（非法条目丢弃）" "grep -q VG_US_IO_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 美国纸面不合格实连通过入池且落保留表" "grep -q VG_US_VERIFY_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 美国实连验证失败记坏名单" "grep -q VG_US_VERIFY_BAD_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 美国 risk>=50 不豁免（验证不触发）" "grep -q VG_US_RISK_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 美国节点跨轮保留（清单消失仍在榜）" "grep -q VG_US_RETAIN_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 美国保留节点死亡移除且清记录" "grep -q VG_US_RETAIN_DROP_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 美国每轮实连验证上限 3" "grep -q VG_US_CAP_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 美国保留节点验证顺延不清记录" "grep -q VG_US_DEFER_OK /tmp/vps-tools-vpngate-unit.out"
+check "单测 非美国纸面不合格行为不变" "grep -q VG_NONUS_UNCHANGED_OK /tmp/vps-tools-vpngate-unit.out"
 check "守护进程 proxycheck 端点与配额常量（静态）" "grep -q 'proxycheck.io/v2' lib/vpngate.py && grep -q 'PROXYCHECK_MAX_NEW_PER_REFRESH = 10' lib/vpngate.py && grep -q 'PROXYCHECK_CACHE_TTL' lib/vpngate.py"
 check "proxycheck 写 key 函数保留（0600/静默读入），菜单已无此项" "grep -q 'vpngate_set_proxycheck' lib/vpngate.sh && grep -q 'proxycheck.key' lib/vpngate.sh && grep -q 'chmod 600' lib/vpngate.sh && grep -q 'read -rsp' lib/vpngate.sh && ! grep -q 'vpngate_set_proxycheck; pause' lib/vpngate.sh"
 check "守护进程有实测探活与坏名单（静态）" "grep -q 'def parse_ping_output' lib/vpngate.py && grep -q 'def probe_latencies' lib/vpngate.py && grep -q 'BAD_NODES_PATH' lib/vpngate.py && grep -q 'PING_COUNT = 10' lib/vpngate.py"
@@ -2062,7 +2222,7 @@ check "控制台通用化：认 X-Forwarded-Proto 定 Cookie Secure" "grep -q 'X
 check "控制台通用化：限速按 X-Forwarded-For 首个 IP 记账" "grep -q 'X-Forwarded-For' lib/vpngate_console.py && grep -q '_client_ip' lib/vpngate_console.py"
 check "控制台通用化：Cookie 不绑 Domain" "! grep -q 'Domain=' lib/vpngate_console.py"
 check "控制台有候选池手动刷新入口与信号文件" "grep -q '/api/pool-refresh' lib/vpngate_console.py && grep -q 'refresh.request' lib/vpngate_console.py && grep -q 'pool-refresh-btn' lib/vpngate_console.py"
-check "控制台排名表带清洁度列与刷新时间行" "grep -q '清洁度' lib/vpngate_console.py && grep -q '更新于' lib/vpngate_console.py && grep -q 'pool_refreshed_at' lib/vpngate_console.py"
+check "控制台排名表已删清洁度/权威分/官方分三列且刷新时间行在" "! grep -q 'data-k=\"clean\"' lib/vpngate_console.py && ! grep -q 'data-k=\"ext\"' lib/vpngate_console.py && ! grep -q 'data-k=\"score\"' lib/vpngate_console.py && ! grep -q 'data-s-clean' lib/vpngate_console.py && ! grep -q 'data-s-ext' lib/vpngate_console.py && ! grep -q 'data-s-score' lib/vpngate_console.py && grep -q '更新于' lib/vpngate_console.py && grep -q 'pool_refreshed_at' lib/vpngate_console.py"
 check "控制台排名表新列与国家 Chip 过滤器（静态）" "grep -q '实测延迟' lib/vpngate_console.py && grep -q '官方速度' lib/vpngate_console.py && grep -q 'cchip' lib/vpngate_console.py && grep -q 'data-cc' lib/vpngate_console.py && grep -q 'pool-cc-filter' lib/vpngate_console.py && grep -q 'fmt_official_speed' lib/vpngate_console.py"
 check "控制台旧分布列表与旧过滤下拉已删净（静态）" "! grep -q 'ccf-box' lib/vpngate_console.py && ! grep -q 'id=\"ccf-btn\"' lib/vpngate_console.py && ! grep -q 'ms-panel' lib/vpngate_console.py && ! grep -q '全部国家' lib/vpngate_console.py"
 check "国家 Chip 选中态走设计系统且当前标记独立（静态）" "grep -q '.cchip.on{background:var(--primary)' lib/vpngate_console.py && grep -q 'cchip-cur' lib/vpngate_console.py"
@@ -2308,10 +2468,10 @@ if phase == "stub":
         and re.search(r'id="pool-next" data-ts="\d+"', body); print("S_NODE_TS")
     assert 'class="ref-line"' in body and 'class="ref-lab"' in body; print("S_REF_LINES")
     assert 'id="pool-err"' in body; print("S_ERR_POOL_SLOT")
-    assert "198.51.100.21" in body and "清洁度" in body and "干净" in body and "中等" in body; print("S_RANK_TABLE")
+    assert "198.51.100.21" in body and "清洁度" not in body and "data-s-clean" not in body and "干净" not in body and "中等" not in body; print("S_RANK_TABLE")
     assert 'class="rank-wrap"' in body; print("S_RANK_WRAP")
-    assert "高风险" in body and 'class="cur"' in body; print("S_RANK_CURRENT")
-    assert "实测延迟" in body and "官方速度" in body and "官方分" in body; print("S_RANK_COLS")
+    assert 'class="cur"' in body and "当前" in body and ">高风险<" not in body and "data-s-clean" not in body; print("S_RANK_CURRENT")
+    assert "实测延迟" in body and "官方速度" in body and "官方分" not in body and 'data-k="score"' not in body and "丢包率" in body; print("S_RANK_COLS")
     assert "12 ms" in body and "96 Mbps" in body and "120 Mbps" in body and "10%" in body and "丢包率" in body; print("S_RANK_MEASURED")
     assert 'class="cchip' in body and 'data-cc="KR"' in body and 'data-cc="JP"' in body; print("S_CHIP_UI")
     assert "日本 · 3" in body and "韩国 · 1" in body and "韩国 · 5" not in body; print("S_CHIP_COUNTS")
@@ -2321,7 +2481,11 @@ if phase == "stub":
     assert 'id="ccf-btn"' not in body and "ccf-box" not in body and "ms-panel" not in body; print("S_CHIP_NO_OLD")
     assert "<b>4</b> 个 · <b>2</b> 个国家" in body; print("S_CHIP_OVERVIEW")
     assert '可用 <b>4</b> 个 · <b>2</b> 个国家' in body and '住宅节点总数（池 90）' in body; print("S_POOL_OVERVIEW_COPY")
-    assert "权威分" in body and "proxycheck.io" in body and ">95<" in body; print("S_RANK_EXT")
+    assert "权威分" not in body and "data-s-ext" not in body and 'data-k="ext"' not in body and "实测延迟" in body and "官方速度" in body; print("S_RANK_NO_EXT")
+    assert "筛选说明" in body and "risk ≥ 50" in body; print("S_RANK_NOTE")
+    assert 'id="us-note"' in body and "美国节点例外" in body and "跨轮保留" in body \
+        and 'style="display:none;margin:6px 0 0"' in body; print("S_RANK_US_NOTE")
+    assert "getElementById('us-note')" in body and "ccSel.indexOf('US')" in body; print("S_RANK_US_NOTE_JS")
     assert 'class="sortable"' in body and 'data-s-lat' in body and 'data-k="loss"' in body; print("S_SORT_UI")
     assert '排序仅影响显示' in body and 'data-ip="198.51.100.21"' in body; print("S_SORT_NOTE")
     st, _, body = jpost(op, base, "/api/pool-refresh", {}, csrf)
@@ -2517,7 +2681,7 @@ json.dump(st, open('data/status.json', 'w'))"
   python3 /tmp/vpngate-console-driver.py stub http://127.0.0.1:18793
   kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
 ) >/tmp/vps-tools-console-a.out 2>&1
-for m in S_UNAUTH_PAGE S_UNAUTH_API S_LOGIN_WRONG S_MUST_REDIRECT S_MUST_BLOCK_PAGE S_MUST_BLOCK_API S_CHANGE_SHORT S_CHANGE_MISMATCH S_CHANGE_OK S_OVERVIEW S_OVERVIEW_TS S_API_UPDATED S_STATE_BADGE_INLINE S_OVERVIEW_NO_POOL S_OVERVIEW_NO_EVENTS S_TABS_ORDER S_CSRF_PRESENT S_CSRF_REJECT S_ROUTE_ON S_ROUTE_OFF S_COUNTRY S_ENABLED S_POOL_TIMES S_NODE_TS S_REF_LINES S_ERR_POOL_SLOT S_RANK_TABLE S_RANK_WRAP S_RANK_CURRENT S_RANK_COLS S_RANK_MEASURED S_CHIP_UI S_CHIP_COUNTS S_CHIP_ORDER S_CHIP_CURRENT S_CHIP_FILTER_JS S_CHIP_NO_OLD S_CHIP_OVERVIEW S_POOL_OVERVIEW_COPY S_RANK_EXT S_SORT_UI S_SORT_NOTE S_REFRESH_POST S_SWITCH_OK S_SWITCH_REJECT S_CONTROL_PORT S_CONTROL_ORDER S_COUNTRY_CANCEL_RESET S_COUNTRY_POLL_GUARD S_ERR_ROUTE_IN_ROW S_ERR_ENABLED_IN_ROW S_ERR_COUNTRY_SLOT S_ERR_AUTOCLEAR S_ERR_CLEAR_ON_OK S_LOGS_ALL S_LOG_TS_EPOCH S_LOGS_ERROR S_LOGS_SWITCH S_LOGS_APPLY S_LOGOUT S_OLD_PW_DEAD S_NEW_PW_OK DRIVER_STUB_DONE; do
+for m in S_UNAUTH_PAGE S_UNAUTH_API S_LOGIN_WRONG S_MUST_REDIRECT S_MUST_BLOCK_PAGE S_MUST_BLOCK_API S_CHANGE_SHORT S_CHANGE_MISMATCH S_CHANGE_OK S_OVERVIEW S_OVERVIEW_TS S_API_UPDATED S_STATE_BADGE_INLINE S_OVERVIEW_NO_POOL S_OVERVIEW_NO_EVENTS S_TABS_ORDER S_CSRF_PRESENT S_CSRF_REJECT S_ROUTE_ON S_ROUTE_OFF S_COUNTRY S_ENABLED S_POOL_TIMES S_NODE_TS S_REF_LINES S_ERR_POOL_SLOT S_RANK_TABLE S_RANK_WRAP S_RANK_CURRENT S_RANK_COLS S_RANK_MEASURED S_CHIP_UI S_CHIP_COUNTS S_CHIP_ORDER S_CHIP_CURRENT S_CHIP_FILTER_JS S_CHIP_NO_OLD S_CHIP_OVERVIEW S_POOL_OVERVIEW_COPY S_RANK_NO_EXT S_RANK_NOTE S_RANK_US_NOTE S_RANK_US_NOTE_JS S_SORT_UI S_SORT_NOTE S_REFRESH_POST S_SWITCH_OK S_SWITCH_REJECT S_CONTROL_PORT S_CONTROL_ORDER S_COUNTRY_CANCEL_RESET S_COUNTRY_POLL_GUARD S_ERR_ROUTE_IN_ROW S_ERR_ENABLED_IN_ROW S_ERR_COUNTRY_SLOT S_ERR_AUTOCLEAR S_ERR_CLEAR_ON_OK S_LOGS_ALL S_LOG_TS_EPOCH S_LOGS_ERROR S_LOGS_SWITCH S_LOGS_APPLY S_LOGOUT S_OLD_PW_DEAD S_NEW_PW_OK DRIVER_STUB_DONE; do
   check "控制台桩验 $m" "grep -q '^$m\$' /tmp/vps-tools-console-a.out"
 done
 check "控制台点刷新确实写出 refresh.request 信号文件" "test -f /tmp/vps-tools-console-a/data/refresh.request"

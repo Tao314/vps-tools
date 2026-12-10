@@ -186,14 +186,6 @@ def fmt_latency(lat, loss):
     return s
 
 
-def fmt_ext_clean(v):
-    """proxycheck.io 权威清洁分（ext_clean = 100 - 风险分）展示：整数原样，
-    缺失/null（未配 Key、未查到、老守护进程无此字段）显「—」。"""
-    if not isinstance(v, int) or isinstance(v, bool):
-        return "—"
-    return str(v)
-
-
 def esc(s):
     return (str(s).replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace('"', "&quot;"))
@@ -877,19 +869,6 @@ style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新<
         for e in ranking:
             cur = bool(e.get("current"))
             badge = ' <span class="badge ok">当前</span>' if cur else ""
-            clean = e.get("clean")
-            if isinstance(clean, int) and not isinstance(clean, bool):
-                tcls = {"干净": "ok", "中等": "warn",
-                        "高风险": "err"}.get(e.get("tier"), "")
-                clean_html = ('<span class="mono">%s</span> '
-                              '<span class="badge %s">%s</span>'
-                              % (clean, tcls, esc(e.get("tier") or "")))
-            else:
-                clean_html = "—"
-            ext_v = fmt_ext_clean(e.get("ext_clean"))
-            ext_html = ("—" if ext_v == "—" else
-                        '<span class="mono">%s</span> '
-                        '<span class="mut small">proxycheck.io</span>' % ext_v)
             lat = e.get("latency_ms")
             lat_txt = ("%d ms" % round(lat) if isinstance(lat, (int, float))
                        and not isinstance(lat, bool) else "—")
@@ -898,25 +877,23 @@ style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新<
                         and not isinstance(loss, bool) else "—")
             rows.append(
                 '<tr data-cc="%s" data-ip="%s" data-s-rank="%s" data-s-cc="%s" '
-                'data-s-isp="%s" data-s-clean="%s" data-s-ext="%s" '
-                'data-s-lat="%s" data-s-loss="%s" data-s-speed="%s" '
-                'data-s-score="%s"%s><td class="mono">%s</td>'
-                '<td class="mono">%s%s</td><td>%s</td><td>%s</td><td>%s</td>'
-                '<td>%s</td><td class="mono">%s</td><td class="mono">%s</td>'
-                '<td class="mono">%s</td><td class="mono">%s</td></tr>'
+                'data-s-isp="%s" '
+                'data-s-lat="%s" data-s-loss="%s" data-s-speed="%s"%s>'
+                '<td class="mono">%s</td>'
+                '<td class="mono">%s%s</td><td>%s</td><td>%s</td>'
+                '<td class="mono">%s</td><td class="mono">%s</td>'
+                '<td class="mono">%s</td></tr>'
                 % (esc(e.get("country_code") or ""), esc(e.get("ip") or ""),
                    esc(e.get("rank", "")), esc(e.get("country_code") or ""),
-                   esc(e.get("isp") or ""), _sort_val(e.get("clean")),
-                   _sort_val(e.get("ext_clean")), _sort_val(lat),
+                   esc(e.get("isp") or ""),
+                   _sort_val(lat),
                    _sort_val(loss), _sort_val(e.get("speed")),
-                   _sort_val(e.get("score")),
                    ' class="cur"' if cur else "", esc(e.get("rank", "")),
                    esc(e.get("ip", "")), badge,
                    esc(country_name(e.get("country_code"))),
-                   esc(e.get("isp") or "—"), clean_html, ext_html,
+                   esc(e.get("isp") or "—"),
                    lat_txt, loss_txt,
-                   esc(fmt_official_speed(e.get("speed"))),
-                   esc(e.get("score", ""))))
+                   esc(fmt_official_speed(e.get("speed")))))
         # 排名表必须包在 .rank-wrap 横滚容器里：横滑只发生在容器内，
         # 表格内容不许越出节点池卡片边界、更不许把整页拖横（用户
         # 2026-12-09 截图批示）；卡片层另有 overflow:hidden 收口。
@@ -928,16 +905,33 @@ style="margin-left:auto;height:36px;padding:0 14px;font-size:13px">立即刷新<
                      '<th data-k="ip" class="sortable">IP<span class="arr"></span></th>'
                      '<th data-k="cc" class="sortable">国家<span class="arr"></span></th>'
                      '<th data-k="isp" class="sortable">运营商<span class="arr"></span></th>'
-                     '<th data-k="clean" class="sortable">清洁度<span class="arr"></span></th>'
-                     '<th data-k="ext" class="sortable">权威分<span class="arr"></span></th>'
                      '<th data-k="lat" class="sortable">实测延迟<span class="arr"></span></th>'
                      '<th data-k="loss" class="sortable">丢包率<span class="arr"></span></th>'
                      '<th data-k="speed" class="sortable">官方速度<span class="arr"></span></th>'
-                     '<th data-k="score" class="sortable">官方分<span class="arr"></span></th>'
                      '</tr></thead><tbody>%s</tbody></table></div>' % "".join(rows))
+    # 筛选注解紧贴概览行下方（解释池/可用这组数字的来历，用户
+    # 2026-12-10 截图指定位置），静态文案、不带动态计数。
+    filter_note = ('<div class="mut small" style="margin:2px 0 0">'
+                   '筛选说明：节点每 15 分钟从 VPNGate 志愿者清单拉取，'
+                   '先剔除机房、云厂商等非住宅节点，再逐个实测连通性'
+                   '（不通或假活直接淘汰），并用 proxycheck.io 风险分'
+                   '过滤高风险节点（risk ≥ 50 剔除）；剩余节点按实测'
+                   '延迟排序，偏好国家优先，每国最多 20 个、总计最多 '
+                   '100 个。</div>')
+    # 美国规则注解：紧跟排名表下方（卡片内、表格之后），默认隐藏；
+    # 国家筛选的选中集合含 US 时才由下方 ccApply 显示（未选国家看
+    # 全部、或只选了别国时不显示），样式与概览行下方的筛选说明
+    # 一致（mut small 弱提示小字）。口径对应守护进程美国专属通道。
+    us_note = ('<div class="mut small" id="us-note" '
+               'style="display:none;margin:6px 0 0">'
+               '美国节点例外：纸面筛选（非住宅标记、本地清洁分）'
+               '不合格的美国节点，经实连验证通过后也会入榜；已入榜'
+               '的美国节点跨轮保留，失效或 proxycheck 风险分 ≥ 50 '
+               '才下榜。</div>')
     pool_card = """
-<div class="card"><h2>节点池</h2>%s%s%s%s</div>""" % (
-        refresh_row, overview_row, chips_html, rank_html)
+<div class="card"><h2>节点池</h2>%s%s%s%s%s%s</div>""" % (
+        refresh_row, overview_row, filter_note, chips_html, rank_html,
+        us_note)
     parts.append(pool_card)
     parts.append("""<script>
 window.onStatus=function(j){
@@ -991,6 +985,8 @@ b.style.display=(ccOpen||i<CC_LIMIT)?'':'none';});
 if(ccMore){ccMore.textContent=ccOpen?'收起':
 ('展开全部（+'+(ccChips.length-CC_LIMIT)+'）');}
 if(ccClear){ccClear.style.display=active?'':'none';}
+var usNote=document.getElementById('us-note');
+if(usNote){usNote.style.display=ccSel.indexOf('US')>=0?'':'none';}
 [].slice.call(document.querySelectorAll('table.rank tbody tr')).forEach(function(tr){
 tr.style.display=ccShow(ccSel,ccAvail.length,tr.getAttribute('data-cc'))?'':'none';});
 try{sessionStorage.setItem('pool-cc-filter',JSON.stringify(ccSel));}catch(e){}}
